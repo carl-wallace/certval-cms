@@ -99,6 +99,15 @@ pub struct VerifiedSignedData {
     pub failed: Vec<(SignerIdentifier, Error)>,
 }
 
+/// What [`CmsEnvironment::verify_signed_data_internal`] found: the content, the certificates the
+/// message carries, and each signer's signature check, in SignerInfo order.
+struct SignatureResults {
+    content_type: ObjectIdentifier,
+    content: Vec<u8>,
+    message_certs: Vec<Certificate>,
+    signers: Vec<(SignerIdentifier, Result<VerifiedSigner>)>,
+}
+
 /// The certificates carried by a SignedData with no signers, e.g. the certificates-only message a
 /// SCEP response carries. Nothing is verified: each certificate is to be vetted on its own before
 /// its key is relied on. A SignedData that has signers is verified with
@@ -275,14 +284,14 @@ impl CmsEnvironment {
         Err(Error::NoMatchingSigner)
     }
 
-    /// Verifies one SignerInfo over `content`, of type `content_type`.
+    /// Verifies one SignerInfo's signature over `content`, of type `content_type`. The signer's
+    /// certificate is not vetted.
     fn verify_signer(
         &self,
         signer: &SignerInfo,
         content_type: ObjectIdentifier,
         content: &[u8],
         message_certs: &[Certificate],
-        settings: Option<&CertificationPathSettings>,
     ) -> Result<VerifiedSigner> {
         let pe = self.pki_environment().ok_or(Error::NoPkiEnvironment)?;
         let (certificate, certificate_origin) =
@@ -345,19 +354,62 @@ impl CmsEnvironment {
             e => Error::Certval(e),
         })?;
 
-        let (vetting, message_ca_certificates) = match settings {
-            Some(settings) => {
-                self.vet_with_candidates(&certificate, KeyUse::Signing, settings, message_certs)?
-            }
-            None => (Vetting::NotPerformed, vec![]),
-        };
         Ok(VerifiedSigner {
             sid: signer.sid.clone(),
             certificate,
             certificate_origin,
-            vetting,
+            vetting: Vetting::NotPerformed,
             signed_attributes: signer.signed_attrs.clone(),
-            message_ca_certificates,
+            message_ca_certificates: vec![],
+        })
+    }
+
+    /// The signature checks of [`verify_signed_data`](Self::verify_signed_data), without vetting
+    /// and without applying a [`SignerPolicy`]: every SignerInfo is verified, and its result is
+    /// reported in SignerInfo order.
+    fn verify_signed_data_internal(
+        &self,
+        content_info: &ContentInfo,
+        detached_content: Option<&[u8]>,
+    ) -> Result<SignatureResults> {
+        let signed_data = signed_data(content_info)?;
+        if signed_data.signer_infos.0.is_empty() {
+            return Err(Error::InvalidInput(String::from(
+                "a SignedData with no signers; its certificates are read with certificates_only",
+            )));
+        }
+        let content_type = signed_data.encap_content_info.econtent_type;
+        let content = match (econtent(content_info)?, detached_content) {
+            (Some(econtent), None) => econtent,
+            (None, Some(content)) => content.to_vec(),
+            (None, None) => {
+                return Err(Error::InvalidInput(String::from(
+                    "the content is detached, and was not supplied",
+                )))
+            }
+            (Some(_), Some(_)) => {
+                return Err(Error::InvalidInput(String::from(
+                    "content supplied for a message that carries its own",
+                )))
+            }
+        };
+        let message_certs = certificates(&signed_data);
+        let signers = signed_data
+            .signer_infos
+            .0
+            .iter()
+            .map(|signer| {
+                (
+                    signer.sid.clone(),
+                    self.verify_signer(signer, content_type, &content, &message_certs),
+                )
+            })
+            .collect();
+        Ok(SignatureResults {
+            content_type,
+            content,
+            message_certs,
+            signers,
         })
     }
 
@@ -397,39 +449,34 @@ impl CmsEnvironment {
         settings: Option<&CertificationPathSettings>,
         policy: SignerPolicy,
     ) -> Result<VerifiedSignedData> {
-        let signed_data = signed_data(content_info)?;
-        if signed_data.signer_infos.0.is_empty() {
-            return Err(Error::InvalidInput(String::from(
-                "a SignedData with no signers; its certificates are read with certificates_only",
-            )));
-        }
-        let content_type = signed_data.encap_content_info.econtent_type;
-        let content = match (econtent(content_info)?, detached_content) {
-            (Some(econtent), None) => econtent,
-            (None, Some(content)) => content.to_vec(),
-            (None, None) => {
-                return Err(Error::InvalidInput(String::from(
-                    "the content is detached, and was not supplied",
-                )))
-            }
-            (Some(_), Some(_)) => {
-                return Err(Error::InvalidInput(String::from(
-                    "content supplied for a message that carries its own",
-                )))
-            }
-        };
-        let message_certs = certificates(&signed_data);
+        let SignatureResults {
+            content_type,
+            content,
+            message_certs,
+            signers: results,
+        } = self.verify_signed_data_internal(content_info, detached_content)?;
 
         let mut signers = vec![];
         let mut failed = vec![];
-        for signer in signed_data.signer_infos.0.iter() {
-            match self.verify_signer(signer, content_type, &content, &message_certs, settings) {
+        for (sid, result) in results {
+            let result = result.and_then(|mut signer| {
+                if let Some(settings) = settings {
+                    (signer.vetting, signer.message_ca_certificates) = self.vet_with_candidates(
+                        &signer.certificate,
+                        KeyUse::Signing,
+                        settings,
+                        &message_certs,
+                    )?;
+                }
+                Ok(signer)
+            });
+            match result {
                 Ok(verified) => signers.push(verified),
                 Err(e) => {
                     if policy == SignerPolicy::All {
                         return Err(e);
                     }
-                    failed.push((signer.sid.clone(), e));
+                    failed.push((sid, e));
                 }
             }
         }
