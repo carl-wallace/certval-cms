@@ -8,7 +8,9 @@
 
 use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
 
-use certval::{CertificationPathSettings, PkiEnvironment};
+use certval::{
+    CertFile, CertVector, CertificateFetcher, CertificationPathSettings, PkiEnvironment,
+};
 use cms::{
     cert::CertificateChoices,
     content_info::CmsVersion,
@@ -44,7 +46,7 @@ use crate::environment_traits::SignerCertificateSource;
 use crate::error::{Error, Result};
 use crate::ess::SigningCertificateV2;
 use crate::signed::{signature_algorithm_digest, signer_matches};
-use crate::vetting::{KeyUse, Vetting};
+use crate::vetting::{is_ca, KeyUse, Vetting};
 
 /// Where a signer's certificate came from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -163,6 +165,36 @@ fn econtent(content_info: &ContentInfo) -> Result<Option<Vec<u8>>> {
         .encap_content_info
         .econtent
         .map(|econtent| econtent.as_bytes().to_vec()))
+}
+
+/// Adds the CA certificates among `message_certs` that `pe`'s certificate source does not hold to
+/// that source, setting a source if `pe` has none. Partial paths are found again when anything was
+/// added.
+fn add_message_ca_certificates(
+    pe: &mut PkiEnvironment,
+    settings: &CertificationPathSettings,
+    message_certs: &[Certificate],
+) -> Result<()> {
+    let mut source = pe.take_certificate_source().unwrap_or_default();
+    let held: Vec<Vec<u8>> = source.get_buffers().into_iter().map(|b| b.bytes).collect();
+    let mut added: Vec<Vec<u8>> = vec![];
+    for cert in message_certs.iter().filter(|c| is_ca(c)) {
+        let der = cert.to_der()?;
+        if held.contains(&der) || added.contains(&der) {
+            continue;
+        }
+        source.push(CertFile {
+            filename: format!("SignedData certificate {}", added.len() + 1),
+            bytes: der.clone(),
+        });
+        added.push(der);
+    }
+    if !added.is_empty() {
+        source.initialize(settings)?;
+        source.find_all_partial_paths(pe, settings);
+    }
+    pe.set_certificate_source(source);
+    Ok(())
 }
 
 fn certificates(signed_data: &SignedData) -> Vec<Certificate> {
@@ -284,16 +316,17 @@ impl CmsEnvironment {
         Err(Error::NoMatchingSigner)
     }
 
-    /// Verifies one SignerInfo's signature over `content`, of type `content_type`. The signer's
-    /// certificate is not vetted.
-    fn verify_signer(
+    /// Verifies one SignerInfo's signature over `content`, of type `content_type`, with `pe`'s
+    /// providers. The signer's certificate is not vetted.
+    fn verify_signer_info(
         &self,
+        pe: Option<&PkiEnvironment>,
         signer: &SignerInfo,
         content_type: ObjectIdentifier,
         content: &[u8],
         message_certs: &[Certificate],
     ) -> Result<VerifiedSigner> {
-        let pe = self.pki_environment().ok_or(Error::NoPkiEnvironment)?;
+        let pe = pe.ok_or(Error::NoPkiEnvironment)?;
         let (certificate, certificate_origin) =
             self.find_signer_certificate(&signer.sid, message_certs)?;
 
@@ -366,9 +399,10 @@ impl CmsEnvironment {
 
     /// The signature checks of [`verify_signed_data`](Self::verify_signed_data), without vetting
     /// and without applying a [`SignerPolicy`]: every SignerInfo is verified, and its result is
-    /// reported in SignerInfo order.
+    /// reported in SignerInfo order. `pe` performs the hashing and signature verification.
     fn verify_signed_data_internal(
         &self,
+        pe: Option<&PkiEnvironment>,
         content_info: &ContentInfo,
         detached_content: Option<&[u8]>,
     ) -> Result<SignatureResults> {
@@ -401,7 +435,7 @@ impl CmsEnvironment {
             .map(|signer| {
                 (
                     signer.sid.clone(),
-                    self.verify_signer(signer, content_type, &content, &message_certs),
+                    self.verify_signer_info(pe, signer, content_type, &content, &message_certs),
                 )
             })
             .collect();
@@ -449,23 +483,22 @@ impl CmsEnvironment {
         settings: Option<&CertificationPathSettings>,
         policy: SignerPolicy,
     ) -> Result<VerifiedSignedData> {
-        let SignatureResults {
-            content_type,
-            content,
-            message_certs,
-            signers: results,
-        } = self.verify_signed_data_internal(content_info, detached_content)?;
+        let checked = self.verify_signed_data_internal(
+            self.pki_environment().map(|pe| pe.as_ref()),
+            content_info,
+            detached_content,
+        )?;
 
         let mut signers = vec![];
         let mut failed = vec![];
-        for (sid, result) in results {
+        for (sid, result) in checked.signers {
             let result = result.and_then(|mut signer| {
                 if let Some(settings) = settings {
                     (signer.vetting, signer.message_ca_certificates) = self.vet_with_candidates(
                         &signer.certificate,
                         KeyUse::Signing,
                         settings,
-                        &message_certs,
+                        &checked.message_certs,
                     )?;
                 }
                 Ok(signer)
@@ -485,8 +518,78 @@ impl CmsEnvironment {
             return Err(first);
         }
         Ok(VerifiedSignedData {
-            content_type,
-            content,
+            content_type: checked.content_type,
+            content: checked.content,
+            signers,
+            failed,
+        })
+    }
+
+    /// Verifies a SignedData as [`verify_signed_data`](Self::verify_signed_data) does, with each
+    /// signer's certificate vetted by [`vet_certificate_async`](Self::vet_certificate_async):
+    /// issuers the `PkiEnvironment`'s certificate source lacks are retrieved with `fetcher`, and
+    /// under certval's `std` feature revocation is checked over the network as the settings ask.
+    ///
+    /// With `settings`, the `PkiEnvironment` is changed, so this environment must hold the only
+    /// reference to it ([`Error::PkiEnvironmentShared`] otherwise): the CA certificates the message
+    /// carries are added to its certificate source, a source being set if it has none, and stay
+    /// there, as do the issuers fetched, so [`VerifiedSigner::message_ca_certificates`] is empty.
+    /// Without settings, nothing is vetted and nothing is changed.
+    pub async fn verify_signed_data_async<F: CertificateFetcher>(
+        &mut self,
+        content_info: &ContentInfo,
+        detached_content: Option<&[u8]>,
+        settings: Option<&CertificationPathSettings>,
+        policy: SignerPolicy,
+        fetcher: &mut F,
+    ) -> Result<VerifiedSignedData> {
+        if settings.is_some() {
+            // Refused before any work when the PkiEnvironment cannot be changed.
+            self.pki_environment_mut()?;
+        }
+        let checked = self.verify_signed_data_internal(
+            self.pki_environment().map(|pe| pe.as_ref()),
+            content_info,
+            detached_content,
+        )?;
+        if let Some(settings) = settings {
+            add_message_ca_certificates(
+                self.pki_environment_mut()?,
+                settings,
+                &checked.message_certs,
+            )?;
+        }
+
+        let mut signers = vec![];
+        let mut failed = vec![];
+        for (sid, result) in checked.signers {
+            let result = match (result, settings) {
+                (Ok(mut signer), Some(settings)) => self
+                    .vet_certificate_async(&signer.certificate, KeyUse::Signing, settings, fetcher)
+                    .await
+                    .map(|vetting| {
+                        signer.vetting = vetting;
+                        signer
+                    }),
+                (result, _) => result,
+            };
+            match result {
+                Ok(verified) => signers.push(verified),
+                Err(e) => {
+                    if policy == SignerPolicy::All {
+                        return Err(e);
+                    }
+                    failed.push((sid, e));
+                }
+            }
+        }
+        if signers.is_empty() {
+            let (_, first) = failed.remove(0);
+            return Err(first);
+        }
+        Ok(VerifiedSignedData {
+            content_type: checked.content_type,
+            content: checked.content,
             signers,
             failed,
         })

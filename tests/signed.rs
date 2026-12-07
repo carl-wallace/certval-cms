@@ -1,7 +1,8 @@
 //! SignedData: messages signed here with every signature algorithm and verified again, with and
 //! without vetting; several signers and the signer policy; signers found through sources; the
 //! failures (a changed content, signature or content type, no signers); a signer whose intermediate
-//! CA only the message carries; and certificates-only messages.
+//! CA only the message carries; certificates-only messages; and asynchronous verification, which
+//! fetches issuers and adds the message's CA certificates to the PkiEnvironment passed.
 //!
 //! With `CERTVAL_CMS_OPENSSL` set to an `openssl` command, messages `openssl cms -sign` builds are
 //! verified here, and messages built here are verified by `openssl cms -verify`.
@@ -20,7 +21,8 @@ use certval_cms::{
 };
 use cms::{content_info::ContentInfo, signed_data::SignedData, signed_data::SignerIdentifier};
 use common::{
-    ca_extensions, day, email_address, environment, issue_by, key_usage, rng, settings, Ca,
+    anchored_pki_environment, ca_extensions, ca_issuers, day, email_address, environment, issue_by,
+    key_usage, rng, settings, Ca,
 };
 use const_oid::db::rfc5911::{ID_CONTENT_TYPE, ID_DATA, ID_ENVELOPED_DATA};
 use der::{
@@ -1616,4 +1618,182 @@ fn a_ber_message_with_a_constructed_econtent_verifies() {
     let ber = ber(&sign(&env, Signer::explicit(&credential)));
     assert!(ContentInfo::from_der(&ber).is_err());
     assert_verifies_vetted(&env, &ContentInfo::from_ber(&ber).unwrap(), "BER");
+}
+
+// ---- verify_signed_data_async
+
+/// Runs `future` to completion on this thread. The futures here never wait on anything, since the
+/// fetcher answers at once and no revocation is fetched, so polling until ready is enough and no
+/// executor is needed.
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    loop {
+        if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return output;
+        }
+    }
+}
+
+/// Answers every fetch with one certificate, recording the URIs it was asked for.
+struct OneCertificateFetcher {
+    certificate: Vec<u8>,
+    uris: Vec<String>,
+}
+
+impl certval::CertificateFetcher for OneCertificateFetcher {
+    async fn fetch(
+        &mut self,
+        _pe: &certval::PkiEnvironment,
+        uris: &[String],
+        cert_source: &mut certval::CertSource,
+    ) -> certval::Result<()> {
+        use certval::CertVector as _;
+        self.uris.extend_from_slice(uris);
+        cert_source.push(certval::CertFile {
+            filename: "fetched".into(),
+            bytes: self.certificate.clone(),
+        });
+        Ok(())
+    }
+}
+
+/// An environment holding the only reference to a PkiEnvironment that trusts `anchor` and has
+/// no certificate source.
+fn async_environment(anchor: &Ca) -> CmsEnvironment {
+    let mut env = CmsEnvironment::new();
+    env.set_pki_environment(Arc::new(anchored_pki_environment(anchor)));
+    env
+}
+
+fn verify_async(
+    env: &mut CmsEnvironment,
+    ci: &ContentInfo,
+    fetcher: &mut impl certval::CertificateFetcher,
+) -> Result<certval_cms::VerifiedSignedData, Error> {
+    block_on(env.verify_signed_data_async(ci, None, Some(&settings()), SignerPolicy::All, fetcher))
+}
+
+#[test]
+fn async_verification_fetches_an_intermediate_neither_the_message_nor_the_environment_holds() {
+    let root = Ca::new("CN=root CA");
+    let intermediate = root.intermediate("CN=intermediate CA");
+    let signatory = rsa_signatory_with(
+        &intermediate,
+        31,
+        vec![
+            key_usage(KeyUsages::DigitalSignature),
+            ca_issuers("http://example.test/intermediate.der"),
+        ],
+    );
+    let ci = SignedDataBuilder::new(MESSAGE)
+        .add_signer(Signer::explicit(&signatory.credential()))
+        .build(&environment(&root, &[]))
+        .unwrap()
+        .content_info;
+
+    // Synchronously, nothing holds the intermediate, so there is no path.
+    assert!(environment(&root, &[])
+        .verify_signed_data(&ci, None, Some(&settings()), SignerPolicy::All)
+        .is_err());
+
+    // Asynchronously, it is fetched from the signer's AIA.
+    let mut env = async_environment(&root);
+    let mut fetcher = OneCertificateFetcher {
+        certificate: intermediate.cert.to_der().unwrap(),
+        uris: vec![],
+    };
+    let verified = verify_async(&mut env, &ci, &mut fetcher).unwrap();
+    assert_eq!(fetcher.uris, vec!["http://example.test/intermediate.der"]);
+    assert!(matches!(verified.signers[0].vetting, Vetting::Validated(_)));
+}
+
+#[test]
+fn async_verification_adds_the_ca_certificates_the_message_carries() {
+    let root = Ca::new("CN=root CA");
+    let intermediate = root.intermediate("CN=intermediate CA");
+    let signatory = rsa_signatory(&intermediate, 32);
+    let ci = SignedDataBuilder::new(MESSAGE)
+        .add_signer(Signer::explicit(&signatory.credential()))
+        .add_certificate(intermediate.cert.clone())
+        .build(&environment(&root, &[]))
+        .unwrap()
+        .content_info;
+
+    let mut env = async_environment(&root);
+    let verified = verify_async(&mut env, &ci, &mut certval::NoFetcher).unwrap();
+    assert!(matches!(verified.signers[0].vetting, Vetting::Validated(_)));
+    // The intermediate went into the PkiEnvironment's certificate source, where it stays, rather
+    // than being reported.
+    assert!(verified.signers[0].message_ca_certificates.is_empty());
+    assert_eq!(
+        env.pki_environment()
+            .unwrap()
+            .certificate_source()
+            .map(certval::CertVector::len),
+        Some(1)
+    );
+}
+
+#[test]
+fn async_verification_refuses_a_key_usage_without_building() {
+    let root = Ca::new("CN=root CA");
+    let intermediate = root.intermediate("CN=intermediate CA");
+    let signatory = rsa_signatory_with(
+        &intermediate,
+        33,
+        vec![
+            key_usage(KeyUsages::KeyEncipherment),
+            ca_issuers("http://example.test/intermediate.der"),
+        ],
+    );
+    let ci = SignedDataBuilder::new(MESSAGE)
+        .add_signer(Signer::explicit(&signatory.credential()))
+        .build(&environment(&root, &[]))
+        .unwrap()
+        .content_info;
+
+    let mut env = async_environment(&root);
+    let mut fetcher = OneCertificateFetcher {
+        certificate: intermediate.cert.to_der().unwrap(),
+        uris: vec![],
+    };
+    let error = verify_async(&mut env, &ci, &mut fetcher).unwrap_err();
+    assert!(matches!(
+        error,
+        Error::Certval(certval::Error::PathValidation(
+            PathValidationStatus::InvalidKeyUsage
+        ))
+    ));
+    // Nothing was fetched: the key usage was checked before building.
+    assert!(fetcher.uris.is_empty());
+}
+
+#[test]
+fn async_verification_refuses_a_shared_pki_environment() {
+    let root = Ca::new("CN=root CA");
+    let signatory = rsa_signatory(&root, 34);
+    let ci = SignedDataBuilder::new(MESSAGE)
+        .add_signer(Signer::explicit(&signatory.credential()))
+        .build(&environment(&root, &[]))
+        .unwrap()
+        .content_info;
+
+    let mut env = async_environment(&root);
+    let _shared = env.pki_environment().unwrap().clone();
+    // Vetting changes the PkiEnvironment, which another reference prevents.
+    assert!(matches!(
+        verify_async(&mut env, &ci, &mut certval::NoFetcher),
+        Err(Error::PkiEnvironmentShared)
+    ));
+    // Without settings nothing is changed, so sharing is no obstacle.
+    let verified = block_on(env.verify_signed_data_async(
+        &ci,
+        None,
+        None,
+        SignerPolicy::All,
+        &mut certval::NoFetcher,
+    ))
+    .unwrap();
+    assert!(matches!(verified.signers[0].vetting, Vetting::NotPerformed));
 }

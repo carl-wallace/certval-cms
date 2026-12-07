@@ -10,9 +10,10 @@ use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::fmt;
 
 use certval::{
-    check_revocation_local, validate_path_rfc5280, CertificationPath, CertificationPathResults,
-    CertificationPathSettings, DeferDecodeSigned, ExtensionProcessing, PDVCertificate,
-    PathValidationStatus, PkiEnvironment, EXTS_OF_INTEREST,
+    build_and_validate, check_revocation_local, validate_path_rfc5280, CertificateFetcher,
+    CertificationPath, CertificationPathResults, CertificationPathSettings, DeferDecodeSigned,
+    ExtensionProcessing, PDVCertificate, PathValidationStatus, PkiEnvironment, StopAt,
+    EXTS_OF_INTEREST,
 };
 use const_oid::db::{
     fips203::{ID_ALG_ML_KEM_1024, ID_ALG_ML_KEM_512, ID_ALG_ML_KEM_768},
@@ -126,12 +127,22 @@ impl CmsEnvironment {
         self.pki_environment.as_ref()
     }
 
+    /// The `PkiEnvironment`, to be changed: [`Error::NoPkiEnvironment`] when none is set, and
+    /// [`Error::PkiEnvironmentShared`] when its `Arc` has another reference.
+    pub(crate) fn pki_environment_mut(&mut self) -> Result<&mut PkiEnvironment> {
+        let pe = self
+            .pki_environment
+            .as_mut()
+            .ok_or(Error::NoPkiEnvironment)?;
+        Arc::get_mut(pe).ok_or(Error::PkiEnvironmentShared)
+    }
+
     /// Vets `cert` for `key_use` under `settings`.
     ///
-    /// Vetting builds the certification paths from `cert` to a trust anchor through the
-    /// [`PkiEnvironment`]'s sources and validates them (RFC 5280) until one is valid, checking
-    /// revocation as `settings` ask, then requires that the certificate's key usage permit
-    /// `key_use`. Revocation is checked with what the `PkiEnvironment` already holds, its cached
+    /// Vetting first requires that the certificate's key usage permit `key_use`, so a certificate
+    /// that does not is refused without building. It then builds the certification paths from
+    /// `cert` to a trust anchor through the [`PkiEnvironment`]'s sources and validates them
+    /// (RFC 5280) until one is valid, checking revocation as `settings` ask. Revocation is checked with what the `PkiEnvironment` already holds, its cached
     /// statuses and registered CRL sources; nothing is fetched. certval's settings check revocation
     /// by default, so a caller without revocation information turns that off or registers it.
     /// Likewise the time of interest is the settings', which under certval without `std` is
@@ -145,6 +156,43 @@ impl CmsEnvironment {
         settings: &CertificationPathSettings,
     ) -> Result<Vetting> {
         Ok(self.vet_with_candidates(cert, key_use, settings, &[])?.0)
+    }
+
+    /// Vets `cert` for `key_use` with `settings`, as [`vet_certificate`](Self::vet_certificate)
+    /// does, but with certval's `build_and_validate`, which changes the `PkiEnvironment`: issuers
+    /// its certificate source lacks are retrieved with `fetcher` and stay in that source, and under
+    /// certval's `std` feature revocation is checked over the network as the settings ask. The
+    /// `PkiEnvironment` needs a certificate source, as `build_and_validate` does.
+    ///
+    /// Because the `PkiEnvironment` is changed, this environment must hold the only reference to
+    /// it: [`Error::PkiEnvironmentShared`] otherwise.
+    pub async fn vet_certificate_async<F: CertificateFetcher>(
+        &mut self,
+        cert: &Certificate,
+        key_use: KeyUse,
+        settings: &CertificationPathSettings,
+        fetcher: &mut F,
+    ) -> Result<Vetting> {
+        let pe = self.pki_environment_mut()?;
+        require_key_usage(cert, key_use)?;
+        let target = pdv_certificate(cert)?;
+        let outcome = build_and_validate(pe, settings, &target, StopAt::FirstValid, fetcher).await;
+        if let Some(e) = outcome.target_rejected {
+            return Err(Error::Certval(e));
+        }
+        if let Some(valid) = outcome.valid_path() {
+            return Ok(Vetting::Validated(Box::new(valid.results.clone())));
+        }
+        // The last path's failure, or that none was found.
+        Err(Error::Certval(
+            outcome
+                .tried
+                .last()
+                .and_then(|tried| tried.outcome.err())
+                .unwrap_or(certval::Error::PathValidation(
+                    PathValidationStatus::NoPathsFound,
+                )),
+        ))
     }
 
     /// Vets as [`vet_certificate`](Self::vet_certificate) does, and if the `PkiEnvironment`'s
@@ -162,13 +210,14 @@ impl CmsEnvironment {
         let Some(pe) = &self.pki_environment else {
             return Err(Error::NoPkiEnvironment);
         };
+        require_key_usage(cert, key_use)?;
         let target = pdv_certificate(cert)?;
 
         let mut paths = vec![];
         pe.get_paths_for_target(&target, &mut paths, 0, settings.get_time_of_interest())?;
         let mut failure = certval::Error::PathValidation(PathValidationStatus::NoPathsFound);
         if let Some(results) = validate_first(pe, settings, &paths, &mut failure) {
-            return Ok((vetted(cert, key_use, results)?, vec![]));
+            return Ok((Vetting::Validated(Box::new(results)), vec![]));
         }
 
         // The message's CA certificates are consulted only when the environment has no valid path.
@@ -197,7 +246,7 @@ impl CmsEnvironment {
             let outcome = validate_path_rfc5280(pe, settings, &path, &mut results)
                 .and_then(|()| check_revocation_local(pe, settings, &path, &mut results));
             match outcome {
-                Ok(()) => return Ok((vetted(cert, key_use, results)?, from_message)),
+                Ok(()) => return Ok((Vetting::Validated(Box::new(results)), from_message)),
                 Err(e) => failure = e,
             }
         }
@@ -266,7 +315,7 @@ fn pdv_certificate(cert: &Certificate) -> Result<PDVCertificate> {
 }
 
 /// Whether `cert` is a CA certificate: basic constraints with cA set.
-fn is_ca(cert: &Certificate) -> bool {
+pub(crate) fn is_ca(cert: &Certificate) -> bool {
     cert.tbs_certificate()
         .extensions()
         .and_then(|exts| exts.iter().find(|e| e.extn_id == ID_CE_BASIC_CONSTRAINTS))
@@ -294,19 +343,15 @@ fn validate_first(
     None
 }
 
-/// The outcome for a certificate whose path validated: [`Vetting::Validated`] if its key usage
-/// permits `key_use`, otherwise an error.
-fn vetted(
-    cert: &Certificate,
-    key_use: KeyUse,
-    results: CertificationPathResults,
-) -> Result<Vetting> {
+/// Refuses `cert` with [`PathValidationStatus::InvalidKeyUsage`] unless its key usage permits
+/// `key_use`. Checked before any path is built, since no path can change the answer.
+fn require_key_usage(cert: &Certificate, key_use: KeyUse) -> Result<()> {
     if !key_usage_permits(cert, key_use)? {
         return Err(Error::Certval(certval::Error::PathValidation(
             PathValidationStatus::InvalidKeyUsage,
         )));
     }
-    Ok(Vetting::Validated(Box::new(results)))
+    Ok(())
 }
 
 /// Prepares the paths from `current` up to a trust anchor, following issuer names through
