@@ -2,7 +2,7 @@
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html), except that
 an increase to the minimum supported Rust version is not treated as a breaking change.
 
-## [Unreleased]
+## [0.1.0-rc.3] - 2026-12-08
 
 ### Added
 - `CmsEnvironment::verify_signed_data_async` and `CmsEnvironment::vet_certificate_async`, which vet
