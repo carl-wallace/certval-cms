@@ -44,7 +44,7 @@ builders and x509-ocsp's builders can sign with a key any provider holds. Every 
 `SigningKey` with its certificate's public key. A key that has no corresponding certificate, implements 
 `SigningKey` alone, to sign its own certificate request or a self-signed root.
 
-## Enveloping
+## EnvelopedData and AuthEnvelopedData
 
 | Recipient | Type | Algorithms |
 |---|---|---|
@@ -91,8 +91,10 @@ whichever its key holder does.
 
 `verify_signed_data` finds each signer's certificate among the message's certificates or through the
 sources, checks content-type, message-digest and signing-certificate-v2, verifies the signature with
-the `PkiEnvironment`, and vets the certificate when settings are given. Every signer must verify,
-or, with `SignerPolicy::Any`, at least one, the failures reported. Detached content is passed to it.
+the `PkiEnvironment`, and vets the certificate when settings are given. A `SignerPolicy` decides
+the outcome: `AllMustVerify`, every signer; `FirstValid`, at least one, stopping at the first that
+verifies; or `ReportAll`, every signer checked and reported without a verdict, for diagnostics.
+Detached content is passed to it.
 A SignedData with no signers is not verified; `certificates_only` reads its certificates. The
 signing-certificate attribute of RFC 2634, which identifies the certificate by its SHA-1 hash, and
 the policies field of signing-certificate-v2 are not processed.

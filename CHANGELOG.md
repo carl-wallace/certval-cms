@@ -4,7 +4,20 @@ an increase to the minimum supported Rust version is not treated as a breaking c
 
 ## [Unreleased]
 
+### Added
+- `SignerPolicy::FirstValid`: verification stops at the first signer that verifies, and
+  `VerifiedSignedData::unchecked` lists the signers after it, which were not checked.
+
 ### Changed
+- `SignerPolicy::All` is renamed `AllMustVerify`, and `SignerPolicy::Any` is replaced by
+  `ReportAll`, which checks and reports every signer without a verdict: the result is `Ok` even when
+  no signer verified. `FirstValid` is the policy that requires at least one. A message that cannot be
+  read, or that has no signers, is still an error under every policy.
+- `VerifiedSignedData::signers` is renamed `verified_signers`.
+- SignedData verification checks one signer at a time, its signature and then, with settings, its
+  certificate, stopping once the policy is decided: under `SignerPolicy::AllMustVerify` at the first
+  failure, before later signers' signatures are checked. The content is hashed once per digest
+  algorithm rather than once per signer.
 - `BuiltSignedData`, what `SignedDataBuilder::build` returns, is renamed `SignedDataWithReport`.
 - `EncryptKeyTransport::encrypt_key_transport`, and `CmsEnvironment::encrypt_key_transport`, return a
   `KeyTransportOutput` with an `encrypted_key` field rather than the bare encrypted key, as key

@@ -122,7 +122,7 @@ fn first_answer<C: ?Sized, T>(
 ///     .add_signer(Signer::explicit(signing_key))
 ///     .build(&env)?;
 /// let verified =
-///     env.verify_signed_data(&signed.content_info, None, Some(settings), SignerPolicy::All)?;
+///     env.verify_signed_data(&signed.content_info, None, Some(settings), SignerPolicy::AllMustVerify)?;
 /// # let _ = (decrypted, verified);
 /// # Ok(())
 /// # }
