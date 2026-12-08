@@ -225,14 +225,14 @@ impl<R: CryptoRng + ?Sized> RecipientInfoBuilder for KeyTransRecipient<'_, R> {
         content_encryption_key: &[u8],
         _rng: &mut R,
     ) -> Result<RecipientInfo> {
-        let enc_key =
+        let output =
             self.env
                 .encrypt_key_transport(self.alg, &self.spki, content_encryption_key)?;
         Ok(RecipientInfo::Ktri(KeyTransRecipientInfo {
             version: key_trans_version(&self.rid),
             rid: self.rid.clone(),
             key_enc_alg: self.alg.algorithm_identifier()?,
-            enc_key: OctetString::new(enc_key)?,
+            enc_key: OctetString::new(output.encrypted_key)?,
         }))
     }
 }

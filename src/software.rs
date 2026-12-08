@@ -51,7 +51,8 @@ use crate::algorithms::{
 
 use crate::environment::CmsEnvironment;
 use crate::environment_traits::{
-    KemOutput, KeyAgreeOutput, RecipientCredential, SigningCredential, SigningKey,
+    KemOutput, KeyAgreeOutput, KeyTransportOutput, RecipientCredential, SigningCredential,
+    SigningKey,
 };
 use crate::error::{Error, Result};
 use crate::recipient::{ecc_cms_shared_info, kem_other_info};
@@ -71,20 +72,21 @@ pub fn encrypt_key_transport_rust_crypto(
     alg: KeyTransportAlgorithm,
     spki: &SubjectPublicKeyInfoOwned,
     cek: &[u8],
-) -> Result<Vec<u8>> {
+) -> Result<KeyTransportOutput> {
     if spki.algorithm.oid != RSA_ENCRYPTION {
         return Err(Error::Unrecognized);
     }
     let key = RsaPublicKey::from_pkcs1_der(spki.subject_public_key.raw_bytes()).map_err(crypto)?;
     let mut rng = rng();
-    match alg {
+    let encrypted_key = match alg {
         KeyTransportAlgorithm::RsaPkcs1v15 => key.encrypt(&mut rng, Pkcs1v15Encrypt, cek),
         KeyTransportAlgorithm::RsaOaepSha1 => key.encrypt(&mut rng, Oaep::<sha1::Sha1>::new(), cek),
         KeyTransportAlgorithm::RsaOaepSha256 => key.encrypt(&mut rng, Oaep::<Sha256>::new(), cek),
         KeyTransportAlgorithm::RsaOaepSha384 => key.encrypt(&mut rng, Oaep::<Sha384>::new(), cek),
         KeyTransportAlgorithm::RsaOaepSha512 => key.encrypt(&mut rng, Oaep::<Sha512>::new(), cek),
     }
-    .map_err(crypto)
+    .map_err(crypto)?;
+    Ok(KeyTransportOutput { encrypted_key })
 }
 
 /// Wraps `cek` under `kek` with AES key wrap (RFC 3394).

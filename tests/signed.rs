@@ -1,7 +1,8 @@
 //! SignedData: messages signed here with every signature algorithm and verified again, with and
 //! without vetting; several signers and the signer policy; signers found through sources; the
 //! failures (a changed content, signature or content type, no signers); a signer whose intermediate
-//! CA only the message carries; and certificates-only messages.
+//! CA only the message carries; certificates-only messages; and asynchronous verification, which
+//! fetches issuers and adds the message's CA certificates to the PkiEnvironment passed.
 //!
 //! With `CERTVAL_CMS_OPENSSL` set to an `openssl` command, messages `openssl cms -sign` builds are
 //! verified here, and messages built here are verified by `openssl cms -verify`.
@@ -9,28 +10,35 @@
 mod common;
 
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use certval::PathValidationStatus;
+use certval::{PathValidationStatus, PkiEnvironment};
 use certval_cms::{
     certificates_only, rsa_pss, signer_identifier, CertificateOrigin, CmsEnvironment,
-    CredentialOrigin, DigestAlgorithm, Error, IncludeCertificates, SignedDataBuilder, Signer,
-    SignerCertificateSource, SignerPolicy, SigningCredentialLookup, SingleSigningCredential,
-    SoftwareSigningKey, Vetting,
+    CredentialOrigin, DigestAlgorithm, Error, IncludeCertificates, KeyUse, SignedDataBuilder,
+    Signer, SignerCertificateSource, SignerPolicy, SigningCredentialLookup, SoftwareSigningKey,
+    Vetting,
 };
 use cms::{content_info::ContentInfo, signed_data::SignedData, signed_data::SignerIdentifier};
 use common::{
-    ca_extensions, day, email_address, environment, issue_by, key_usage, rng, settings, Ca,
+    anchored_pki_environment, ca_extensions, ca_issuers, day, email_address, environment,
+    extension, issue_by, key_usage, pki_environment, rng, settings, Ca,
 };
 use const_oid::db::rfc5911::{ID_CONTENT_TYPE, ID_DATA, ID_ENVELOPED_DATA};
+use const_oid::db::rfc5912::{ID_CE_BASIC_CONSTRAINTS, ID_SHA_256};
+use const_oid::ObjectIdentifier;
 use der::{
     asn1::{OctetString, SetOfVec},
     Any, Decode, Encode,
 };
 use elliptic_curve::Generate as _;
 use p256::pkcs8::{EncodePrivateKey, EncodePublicKey};
+use x509_cert::spki::AlgorithmIdentifierOwned;
 use x509_cert::{
-    ext::{pkix::KeyUsages, Extension},
+    ext::{
+        pkix::{BasicConstraints, KeyUsages},
+        Extension,
+    },
     name::Name,
     Certificate,
 };
@@ -94,12 +102,12 @@ fn sign(env: &CmsEnvironment, signer: Signer<'_>) -> ContentInfo {
 
 fn assert_verifies_vetted(env: &CmsEnvironment, ci: &ContentInfo, name: &str) {
     let verified = env
-        .verify_signed_data(ci, None, Some(&settings()), SignerPolicy::All)
+        .verify_signed_data(ci, None, Some(&settings()), SignerPolicy::AllMustVerify)
         .unwrap_or_else(|e| panic!("{name}: {e}"));
     assert_eq!(verified.content, MESSAGE, "{name}");
     assert_eq!(verified.content_type, ID_DATA, "{name}");
-    assert_eq!(verified.signers.len(), 1, "{name}");
-    let signer = &verified.signers[0];
+    assert_eq!(verified.verified_signers.len(), 1, "{name}");
+    let signer = &verified.verified_signers[0];
     assert!(matches!(signer.vetting, Vetting::Validated(_)), "{name}");
     assert_eq!(
         signer.certificate_origin,
@@ -195,9 +203,12 @@ fn without_settings_the_signer_is_not_vetted() {
     let signatory = rsa_signatory(&ca, 4);
     let ci = sign(&env, Signer::explicit(&signatory.credential()));
     let verified = env
-        .verify_signed_data(&ci, None, None, SignerPolicy::All)
+        .verify_signed_data(&ci, None, None, SignerPolicy::AllMustVerify)
         .unwrap();
-    assert!(matches!(verified.signers[0].vetting, Vetting::NotPerformed));
+    assert!(matches!(
+        verified.verified_signers[0].vetting,
+        Vetting::NotPerformed
+    ));
 }
 
 #[test]
@@ -223,10 +234,10 @@ fn several_signers_each_verify_and_report() {
             &built.content_info,
             None,
             Some(&settings()),
-            SignerPolicy::All,
+            SignerPolicy::AllMustVerify,
         )
         .unwrap();
-    assert_eq!(verified.signers.len(), 2);
+    assert_eq!(verified.verified_signers.len(), 2);
     assert!(verified.failed.is_empty());
 }
 
@@ -256,15 +267,15 @@ fn a_signer_certificate_the_message_omits_is_found_through_a_source() {
         .unwrap()
         .content_info;
     assert!(matches!(
-        env.verify_signed_data(&ci, None, None, SignerPolicy::All),
+        env.verify_signed_data(&ci, None, None, SignerPolicy::AllMustVerify),
         Err(Error::NoMatchingSigner)
     ));
     env.add_signer_certificate_source(Directory(signatory.cert.clone()));
     let verified = env
-        .verify_signed_data(&ci, None, Some(&settings()), SignerPolicy::All)
+        .verify_signed_data(&ci, None, Some(&settings()), SignerPolicy::AllMustVerify)
         .unwrap();
     assert_eq!(
-        verified.signers[0].certificate_origin,
+        verified.verified_signers[0].certificate_origin,
         CertificateOrigin::Source(0)
     );
 }
@@ -318,7 +329,7 @@ fn a_changed_content_fails_the_message_digest() {
     let mut sd = signed_data(&sign(&env, Signer::explicit(&signatory.credential())));
     sd.encap_content_info.econtent =
         Some(Any::encode_from(&OctetString::new(b"other content".to_vec()).unwrap()).unwrap());
-    match env.verify_signed_data(&content_info(&sd), None, None, SignerPolicy::All) {
+    match env.verify_signed_data(&content_info(&sd), None, None, SignerPolicy::AllMustVerify) {
         Err(Error::Crypto(e)) => assert_eq!(e, "the message digest does not match the content"),
         other => panic!("{:?}", other.map(|_| ())),
     }
@@ -337,7 +348,7 @@ fn a_changed_signature_fails_verification() {
     infos[0].signature = OctetString::new(signature).unwrap();
     sd.signer_infos = cms::signed_data::SignerInfos::try_from(infos).unwrap();
     assert!(matches!(
-        env.verify_signed_data(&content_info(&sd), None, None, SignerPolicy::All),
+        env.verify_signed_data(&content_info(&sd), None, None, SignerPolicy::AllMustVerify),
         Err(Error::Certval(_))
     ));
 }
@@ -354,7 +365,7 @@ fn a_digest_algorithm_the_signature_algorithm_does_not_use_is_refused() {
     infos[0].digest_alg = DigestAlgorithm::Sha384.algorithm_identifier();
     sd.signer_infos = cms::signed_data::SignerInfos::try_from(infos).unwrap();
     assert!(matches!(
-        env.verify_signed_data(&content_info(&sd), None, None, SignerPolicy::All),
+        env.verify_signed_data(&content_info(&sd), None, None, SignerPolicy::AllMustVerify),
         Err(Error::InvalidInput(_))
     ));
 }
@@ -380,7 +391,7 @@ fn a_digest_algorithm_no_implementation_hashes_is_unrecognized() {
     };
     sd.signer_infos = cms::signed_data::SignerInfos::try_from(infos).unwrap();
     assert!(matches!(
-        env.verify_signed_data(&content_info(&sd), None, None, SignerPolicy::All),
+        env.verify_signed_data(&content_info(&sd), None, None, SignerPolicy::AllMustVerify),
         Err(Error::Unrecognized)
     ));
 }
@@ -462,7 +473,7 @@ fn a_content_type_attribute_that_does_not_match_is_refused() {
     let mut sd = signed_data(&sign(&env, Signer::explicit(&signatory.credential())));
     sd.encap_content_info.econtent_type = ID_ENVELOPED_DATA;
     assert!(matches!(
-        env.verify_signed_data(&content_info(&sd), None, None, SignerPolicy::All),
+        env.verify_signed_data(&content_info(&sd), None, None, SignerPolicy::AllMustVerify),
         Err(Error::InvalidInput(_))
     ));
 }
@@ -482,13 +493,184 @@ fn the_signer_policy_decides_whether_one_failure_fails_the_message() {
         .unwrap()
         .content_info;
     assert!(env
-        .verify_signed_data(&ci, None, Some(&settings()), SignerPolicy::All)
+        .verify_signed_data(&ci, None, Some(&settings()), SignerPolicy::AllMustVerify)
         .is_err());
     let verified = env
-        .verify_signed_data(&ci, None, Some(&settings()), SignerPolicy::Any)
+        .verify_signed_data(&ci, None, Some(&settings()), SignerPolicy::ReportAll)
         .unwrap();
-    assert_eq!(verified.signers.len(), 1);
+    assert_eq!(verified.verified_signers.len(), 1);
     assert_eq!(verified.failed.len(), 1);
+}
+
+/// An environment trusting `ca` whose hashing records the digest algorithm of every hash of
+/// [`MESSAGE`], i.e. every message digest computed for a signer.
+fn digest_recording_environment(ca: &Ca) -> (CmsEnvironment, Arc<Mutex<Vec<ObjectIdentifier>>>) {
+    let Ok(mut pe) = Arc::try_unwrap(pki_environment(ca, &[])) else {
+        unreachable!("a new PkiEnvironment has one owner")
+    };
+    let digests = Arc::new(Mutex::new(vec![]));
+    let recorded = digests.clone();
+    pe.clear_calculate_hash_callbacks();
+    pe.add_calculate_hash_callback(
+        move |pe: &PkiEnvironment, alg: &AlgorithmIdentifierOwned, buffer: &[u8]| {
+            if buffer == MESSAGE {
+                recorded.lock().unwrap().push(alg.oid);
+            }
+            certval::calculate_hash_rust_crypto(pe, alg, buffer)
+        },
+    );
+    let mut env = CmsEnvironment::new();
+    env.populate_software();
+    env.set_pki_environment(Arc::new(pe));
+    (env, digests)
+}
+
+/// A message signed by an RSA signer with SHA-256 and an ECDSA signer with SHA-384, so that each
+/// signer's message digest is told apart by its algorithm, with the SignerInfos' digest
+/// algorithms in message order.
+fn two_signer_message(env: &CmsEnvironment, ca: &Ca) -> (ContentInfo, [ObjectIdentifier; 2]) {
+    let rsa = rsa_signatory(ca, 30);
+    let ec = ec_signatory!(p256, ca, 31);
+    let (rsa_key, ec_key) = (rsa.credential(), ec.credential());
+    let ci = SignedDataBuilder::new(MESSAGE)
+        .add_signer(Signer::explicit(&rsa_key))
+        .add_signer(Signer::explicit(&ec_key).digest(DigestAlgorithm::Sha384))
+        .build(env)
+        .unwrap()
+        .content_info;
+    let order = signed_data(&ci)
+        .signer_infos
+        .0
+        .iter()
+        .map(|signer| signer.digest_alg.oid)
+        .collect::<Vec<_>>();
+    (ci, order.try_into().unwrap())
+}
+
+/// `ci` with a byte of the first SignerInfo's signature changed. The change keeps the signature's
+/// length, so the SET OF order, decided before the signature octets, is kept too.
+fn with_first_signature_broken(ci: &ContentInfo) -> ContentInfo {
+    let mut sd = signed_data(ci);
+    let mut infos = sd.signer_infos.0.into_vec();
+    let first_sid = infos[0].sid.clone();
+    let mut signature = infos[0].signature.as_bytes().to_vec();
+    signature[10] ^= 0x01;
+    infos[0].signature = OctetString::new(signature).unwrap();
+    sd.signer_infos = cms::signed_data::SignerInfos::try_from(infos).unwrap();
+    let broken = content_info(&sd);
+    assert_eq!(
+        signed_data(&broken)
+            .signer_infos
+            .0
+            .iter()
+            .next()
+            .unwrap()
+            .sid,
+        first_sid
+    );
+    broken
+}
+
+#[test]
+fn signers_sharing_a_digest_algorithm_hash_the_content_once() {
+    let ca = Ca::new("CN=test CA");
+    let (env, digests) = digest_recording_environment(&ca);
+    let (rsa, ec) = (rsa_signatory(&ca, 32), ec_signatory!(p256, ca, 33));
+    let (rsa_key, ec_key) = (rsa.credential(), ec.credential());
+    let ci = SignedDataBuilder::new(MESSAGE)
+        .add_signer(Signer::explicit(&rsa_key))
+        .add_signer(Signer::explicit(&ec_key))
+        .build(&env)
+        .unwrap()
+        .content_info;
+    digests.lock().unwrap().clear();
+    let verified = env
+        .verify_signed_data(&ci, None, None, SignerPolicy::AllMustVerify)
+        .unwrap();
+    assert_eq!(verified.verified_signers.len(), 2);
+    assert_eq!(*digests.lock().unwrap(), [ID_SHA_256]);
+}
+
+#[test]
+fn all_stops_at_the_first_signer_that_fails() {
+    let ca = Ca::new("CN=test CA");
+    let (env, digests) = digest_recording_environment(&ca);
+    let (ci, order) = two_signer_message(&env, &ca);
+    let ci = with_first_signature_broken(&ci);
+    digests.lock().unwrap().clear();
+    assert!(env
+        .verify_signed_data(&ci, None, None, SignerPolicy::AllMustVerify)
+        .is_err());
+    // The second signer's digest was never computed: it was not checked.
+    assert_eq!(*digests.lock().unwrap(), [order[0]]);
+}
+
+#[test]
+fn first_valid_stops_at_the_first_signer_that_verifies() {
+    let ca = Ca::new("CN=test CA");
+    let (env, digests) = digest_recording_environment(&ca);
+    let (ci, order) = two_signer_message(&env, &ca);
+    let second_sid = signed_data(&ci)
+        .signer_infos
+        .0
+        .iter()
+        .nth(1)
+        .unwrap()
+        .sid
+        .clone();
+    digests.lock().unwrap().clear();
+    let verified = env
+        .verify_signed_data(&ci, None, Some(&settings()), SignerPolicy::FirstValid)
+        .unwrap();
+    assert_eq!(verified.verified_signers.len(), 1);
+    assert!(verified.failed.is_empty());
+    assert_eq!(verified.unchecked, [second_sid]);
+    assert_eq!(*digests.lock().unwrap(), [order[0]]);
+}
+
+#[test]
+fn first_valid_reports_the_failures_before_the_signer_that_verifies() {
+    let ca = Ca::new("CN=test CA");
+    let (env, digests) = digest_recording_environment(&ca);
+    let (ci, order) = two_signer_message(&env, &ca);
+    let ci = with_first_signature_broken(&ci);
+    digests.lock().unwrap().clear();
+    let verified = env
+        .verify_signed_data(&ci, None, Some(&settings()), SignerPolicy::FirstValid)
+        .unwrap();
+    assert_eq!(verified.verified_signers.len(), 1);
+    assert_eq!(verified.failed.len(), 1);
+    assert!(verified.unchecked.is_empty());
+    assert_eq!(*digests.lock().unwrap(), order);
+}
+
+#[test]
+fn report_all_reports_every_signer_even_when_none_verifies() {
+    let ca = Ca::new("CN=test CA");
+    let env = environment(&ca, &[]);
+    // Both signers' certificates chain to a CA the environment does not trust.
+    let other = Ca::new("CN=other CA");
+    let (first, second) = (rsa_signatory(&other, 40), rsa_signatory(&other, 41));
+    let (first_key, second_key) = (first.credential(), second.credential());
+    let ci = SignedDataBuilder::new(MESSAGE)
+        .add_signer(Signer::explicit(&first_key))
+        .add_signer(Signer::explicit(&second_key))
+        .build(&env)
+        .unwrap()
+        .content_info;
+    for policy in [SignerPolicy::AllMustVerify, SignerPolicy::FirstValid] {
+        assert!(
+            env.verify_signed_data(&ci, None, Some(&settings()), policy)
+                .is_err(),
+            "{policy:?}"
+        );
+    }
+    let report = env
+        .verify_signed_data(&ci, None, Some(&settings()), SignerPolicy::ReportAll)
+        .unwrap();
+    assert!(report.verified_signers.is_empty());
+    assert_eq!(report.failed.len(), 2);
+    assert!(report.unchecked.is_empty());
 }
 
 #[test]
@@ -504,7 +686,7 @@ fn a_signed_data_with_no_signers_is_not_verified_but_its_certificates_are_read()
     sd.signer_infos = cms::signed_data::SignerInfos::try_from(vec![]).unwrap();
     let ci = content_info(&sd);
     assert!(matches!(
-        env.verify_signed_data(&ci, None, None, SignerPolicy::Any),
+        env.verify_signed_data(&ci, None, None, SignerPolicy::ReportAll),
         Err(Error::InvalidInput(_))
     ));
     assert_eq!(
@@ -531,20 +713,25 @@ fn an_intermediate_only_the_message_carries_is_used_and_reported() {
         .unwrap()
         .content_info;
     let verified = env
-        .verify_signed_data(&ci, None, Some(&settings()), SignerPolicy::All)
+        .verify_signed_data(&ci, None, Some(&settings()), SignerPolicy::AllMustVerify)
         .unwrap();
-    assert!(matches!(verified.signers[0].vetting, Vetting::Validated(_)));
+    assert!(matches!(
+        verified.verified_signers[0].vetting,
+        Vetting::Validated(_)
+    ));
     assert_eq!(
-        verified.signers[0].message_ca_certificates,
+        verified.verified_signers[0].message_ca_certificates,
         vec![intermediate.cert.clone()]
     );
 
     // An environment that already has the intermediate needs nothing from the message.
     let env = environment(&root, &[&intermediate.cert]);
     let verified = env
-        .verify_signed_data(&ci, None, Some(&settings()), SignerPolicy::All)
+        .verify_signed_data(&ci, None, Some(&settings()), SignerPolicy::AllMustVerify)
         .unwrap();
-    assert!(verified.signers[0].message_ca_certificates.is_empty());
+    assert!(verified.verified_signers[0]
+        .message_ca_certificates
+        .is_empty());
 
     // Without the intermediate anywhere, there is no path.
     let bare = SignedDataBuilder::new(MESSAGE)
@@ -553,7 +740,7 @@ fn an_intermediate_only_the_message_carries_is_used_and_reported() {
         .unwrap()
         .content_info;
     assert!(environment(&root, &[])
-        .verify_signed_data(&bare, None, Some(&settings()), SignerPolicy::All)
+        .verify_signed_data(&bare, None, Some(&settings()), SignerPolicy::AllMustVerify)
         .is_err());
 }
 
@@ -595,15 +782,23 @@ fn ca_certificates_bearing_the_issuers_name_without_its_key_are_passed_over() {
 
     let started = std::time::Instant::now();
     let verified = env
-        .verify_signed_data(&with, None, Some(&settings()), SignerPolicy::All)
+        .verify_signed_data(&with, None, Some(&settings()), SignerPolicy::AllMustVerify)
         .unwrap();
-    assert!(matches!(verified.signers[0].vetting, Vetting::Validated(_)));
+    assert!(matches!(
+        verified.verified_signers[0].vetting,
+        Vetting::Validated(_)
+    ));
     assert_eq!(
-        verified.signers[0].message_ca_certificates,
+        verified.verified_signers[0].message_ca_certificates,
         vec![intermediate.cert.clone()]
     );
     assert!(matches!(
-        env.verify_signed_data(&without, None, Some(&settings()), SignerPolicy::All),
+        env.verify_signed_data(
+            &without,
+            None,
+            Some(&settings()),
+            SignerPolicy::AllMustVerify
+        ),
         Err(Error::Certval(_))
     ));
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
@@ -675,7 +870,7 @@ fn openssl_and_this_crate_verify_each_others_messages() {
         );
         let ci = ContentInfo::from_der(&output.stdout).unwrap();
         let verified = env
-            .verify_signed_data(&ci, None, Some(&settings()), SignerPolicy::All)
+            .verify_signed_data(&ci, None, Some(&settings()), SignerPolicy::AllMustVerify)
             .unwrap_or_else(|e| panic!("{name}, OpenSSL's message: {e}"));
         assert_eq!(verified.content, MESSAGE);
 
@@ -803,12 +998,12 @@ fn openssl_messages_with_two_signers_or_an_intermediate_verify() {
         ],
     );
     let verified = env
-        .verify_signed_data(&ci, None, Some(&settings()), SignerPolicy::All)
+        .verify_signed_data(&ci, None, Some(&settings()), SignerPolicy::AllMustVerify)
         .unwrap();
     assert_eq!(verified.content, MESSAGE);
-    assert_eq!(verified.signers.len(), 2);
+    assert_eq!(verified.verified_signers.len(), 2);
     assert!(verified
-        .signers
+        .verified_signers
         .iter()
         .all(|s| matches!(s.vetting, Vetting::Validated(_))));
 
@@ -830,11 +1025,14 @@ fn openssl_messages_with_two_signers_or_an_intermediate_verify() {
         ],
     );
     let verified = env
-        .verify_signed_data(&ci, None, Some(&settings()), SignerPolicy::All)
+        .verify_signed_data(&ci, None, Some(&settings()), SignerPolicy::AllMustVerify)
         .unwrap();
-    assert!(matches!(verified.signers[0].vetting, Vetting::Validated(_)));
+    assert!(matches!(
+        verified.verified_signers[0].vetting,
+        Vetting::Validated(_)
+    ));
     assert_eq!(
-        verified.signers[0].message_ca_certificates,
+        verified.verified_signers[0].message_ca_certificates,
         vec![intermediate.cert.clone()]
     );
 }
@@ -933,7 +1131,7 @@ fn another_certificate_for_the_same_key_is_refused() {
         .build(&env)
         .unwrap()
         .content_info;
-    match env.verify_signed_data(&ci, None, None, SignerPolicy::All) {
+    match env.verify_signed_data(&ci, None, None, SignerPolicy::AllMustVerify) {
         Err(Error::InvalidInput(e)) => {
             assert_eq!(
                 e,
@@ -960,21 +1158,31 @@ fn detached_content_is_signed_and_verified_when_supplied() {
         .content_info;
     assert!(signed_data(&ci).encap_content_info.econtent.is_none());
     let verified = env
-        .verify_signed_data(&ci, Some(MESSAGE), Some(&settings()), SignerPolicy::All)
+        .verify_signed_data(
+            &ci,
+            Some(MESSAGE),
+            Some(&settings()),
+            SignerPolicy::AllMustVerify,
+        )
         .unwrap();
     assert_eq!(verified.content, MESSAGE);
     assert!(matches!(
-        env.verify_signed_data(&ci, None, None, SignerPolicy::All),
+        env.verify_signed_data(&ci, None, None, SignerPolicy::AllMustVerify),
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
-        env.verify_signed_data(&ci, Some(b"other content"), None, SignerPolicy::All),
+        env.verify_signed_data(
+            &ci,
+            Some(b"other content"),
+            None,
+            SignerPolicy::AllMustVerify
+        ),
         Err(Error::Crypto(_))
     ));
     // Content passed for a message that carries its own is refused.
     let attached = sign(&env, Signer::explicit(&credential));
     assert!(matches!(
-        env.verify_signed_data(&attached, Some(MESSAGE), None, SignerPolicy::All),
+        env.verify_signed_data(&attached, Some(MESSAGE), None, SignerPolicy::AllMustVerify),
         Err(Error::InvalidInput(_))
     ));
 }
@@ -993,9 +1201,14 @@ fn content_hashed_elsewhere_is_signed_by_signers_using_that_digest() {
         .unwrap()
         .content_info;
     let verified = env
-        .verify_signed_data(&ci, Some(MESSAGE), Some(&settings()), SignerPolicy::All)
+        .verify_signed_data(
+            &ci,
+            Some(MESSAGE),
+            Some(&settings()),
+            SignerPolicy::AllMustVerify,
+        )
         .unwrap();
-    assert_eq!(verified.signers.len(), 1);
+    assert_eq!(verified.verified_signers.len(), 1);
     assert!(matches!(
         SignedDataBuilder::from_digest(DigestAlgorithm::Sha384, &digest)
             .add_signer(Signer::explicit(&credential))
@@ -1088,10 +1301,10 @@ fn a_signature_signer_signs_with_its_own_algorithm() {
             &built.content_info,
             None,
             Some(&settings()),
-            SignerPolicy::All,
+            SignerPolicy::AllMustVerify,
         )
         .unwrap();
-    assert_eq!(verified.signers.len(), 2);
+    assert_eq!(verified.verified_signers.len(), 2);
 
     // Asked for another algorithm, the signer declines.
     assert!(matches!(
@@ -1119,94 +1332,6 @@ fn a_signature_signer_signs_with_its_own_algorithm() {
     assert!(
         certval_cms::CredentialSigner::new(&env, &ec_credential, DigestAlgorithm::Sha384).is_ok()
     );
-}
-
-// ---- nested content
-
-#[test]
-fn signed_and_enveloped_layers_are_unwrapped_in_either_order() {
-    use certval_cms::{
-        ContentEncryptionAlgorithm, EnvelopedDataBuilder, KeyTransRecipient, KeyTransportAlgorithm,
-        Layer, SoftwareRecipientKey,
-    };
-    let ca = Ca::new("CN=test CA");
-    let env = environment(&ca, &[]);
-    let signatory = rsa_signatory(&ca, 25);
-    let signing_key = signatory.credential();
-    let key = rsa::PrivateKey::new(&mut rng(), 2048).unwrap();
-    let recipient_cert = ca.issue(
-        key.to_public_key().to_public_key_der().unwrap().as_bytes(),
-        26,
-        vec![key_usage(KeyUsages::KeyEncipherment)],
-        day(),
-    );
-    let recipient_key = SoftwareRecipientKey::from_pkcs8_der(
-        recipient_cert.clone(),
-        key.to_pkcs8_der().unwrap().as_bytes(),
-    )
-    .unwrap();
-    let envelop = |content: &[u8], content_type| {
-        let recipient = KeyTransRecipient::from_certificate(
-            &env,
-            &recipient_cert,
-            Some(&settings()),
-            KeyTransportAlgorithm::RsaOaepSha256,
-        )
-        .unwrap();
-        let mut builder =
-            EnvelopedDataBuilder::new(content, ContentEncryptionAlgorithm::Aes256Cbc).unwrap();
-        builder.content_type(content_type);
-        builder
-            .add_recipient(recipient)
-            .build_content_info(&env, &mut rng())
-            .unwrap()
-    };
-    let sign_as = |content: &[u8], content_type| {
-        SignedDataBuilder::new(content)
-            .content_type(content_type)
-            .add_signer(Signer::explicit(&signing_key))
-            .build(&env)
-            .unwrap()
-            .content_info
-    };
-
-    // Signed, then enveloped: SignedData inside EnvelopedData.
-    let signed = sign_as(MESSAGE, ID_DATA);
-    let outer = envelop(
-        &signed.content.to_der().unwrap(),
-        const_oid::db::rfc5911::ID_SIGNED_DATA,
-    );
-    let unwrapped = env
-        .unwrap_content_info(
-            &outer,
-            Some(&recipient_key),
-            Some(&settings()),
-            SignerPolicy::All,
-        )
-        .unwrap();
-    assert!(matches!(
-        unwrapped.layers.as_slice(),
-        [Layer::Enveloped(_), Layer::Signed(_)]
-    ));
-    assert_eq!(unwrapped.content_type, ID_DATA);
-    assert_eq!(unwrapped.content, MESSAGE);
-
-    // Enveloped, then signed: EnvelopedData inside SignedData.
-    let enveloped = envelop(MESSAGE, ID_DATA);
-    let outer = sign_as(&enveloped.content.to_der().unwrap(), ID_ENVELOPED_DATA);
-    let unwrapped = env
-        .unwrap_content_info(
-            &outer,
-            Some(&recipient_key),
-            Some(&settings()),
-            SignerPolicy::All,
-        )
-        .unwrap();
-    assert!(matches!(
-        unwrapped.layers.as_slice(),
-        [Layer::Signed(_), Layer::Enveloped(_)]
-    ));
-    assert_eq!(unwrapped.content, MESSAGE);
 }
 
 // ---- ML-DSA
@@ -1548,10 +1673,13 @@ fn a_signer_found_by_email_address_signs_with_the_first_credential_permitting_si
             &built.content_info,
             None,
             Some(&settings()),
-            SignerPolicy::All,
+            SignerPolicy::AllMustVerify,
         )
         .unwrap();
-    assert_eq!(verified.signers[0].certificate, signatories[1].cert);
+    assert_eq!(
+        verified.verified_signers[0].certificate,
+        signatories[1].cert
+    );
     assert!(matches!(
         SignedDataBuilder::new(MESSAGE)
             .add_signer(Signer::by_email_address("someone@example.com"))
@@ -1616,4 +1744,297 @@ fn a_ber_message_with_a_constructed_econtent_verifies() {
     let ber = ber(&sign(&env, Signer::explicit(&credential)));
     assert!(ContentInfo::from_der(&ber).is_err());
     assert_verifies_vetted(&env, &ContentInfo::from_ber(&ber).unwrap(), "BER");
+}
+
+// ---- verify_signed_data_async
+
+/// Runs `future` to completion on this thread. The futures here never wait on anything, since the
+/// fetcher answers at once and no revocation is fetched, so polling until ready is enough and no
+/// executor is needed.
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    loop {
+        if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return output;
+        }
+    }
+}
+
+/// The trust anchor's constraints are applied by both vetting functions when the settings enforce
+/// them: an anchor allowing no intermediate CA refuses a signer under one, which RFC 5280 alone,
+/// not processing the anchor's basic constraints, accepts.
+#[test]
+fn sync_and_async_vetting_apply_trust_anchor_constraints() {
+    let root = Ca::with_extensions(
+        "CN=constrained root CA",
+        vec![
+            extension(
+                ID_CE_BASIC_CONSTRAINTS,
+                true,
+                &BasicConstraints {
+                    ca: true,
+                    path_len_constraint: Some(0),
+                },
+            ),
+            key_usage(KeyUsages::KeyCertSign | KeyUsages::CRLSign),
+        ],
+    );
+    let intermediate = root.intermediate("CN=intermediate CA");
+    let signer = rsa_signatory(&intermediate, 50);
+    let mut enforced = settings();
+    enforced.set_enforce_trust_anchor_constraints(true);
+
+    for (cps, valid) in [(settings(), true), (enforced, false)] {
+        let mut env = CmsEnvironment::new();
+        env.set_pki_environment(pki_environment(&root, &[&intermediate.cert]));
+        let sync = env.vet_certificate(&signer.cert, KeyUse::Signing, &cps);
+        let async_ = block_on(env.vet_certificate_async(
+            &signer.cert,
+            KeyUse::Signing,
+            &cps,
+            &mut certval::NoFetcher,
+        ));
+        assert_eq!(sync.is_ok(), valid, "sync, enforced: {}", !valid);
+        assert_eq!(async_.is_ok(), valid, "async, enforced: {}", !valid);
+    }
+}
+
+/// Both vetting functions refuse a certificate whose key usage does not permit the use, before
+/// building.
+#[test]
+fn sync_and_async_vetting_check_key_usage() {
+    let root = Ca::new("CN=root CA");
+    let key = p256::SecretKey::generate_from_rng(&mut rng());
+    let cert = root.issue(
+        key.public_key().to_public_key_der().unwrap().as_bytes(),
+        51,
+        vec![key_usage(KeyUsages::KeyAgreement)],
+        day(),
+    );
+    let mut env = CmsEnvironment::new();
+    env.set_pki_environment(pki_environment(&root, &[]));
+    let refused = |result: Result<Vetting, Error>| {
+        matches!(
+            result,
+            Err(Error::Certval(certval::Error::PathValidation(
+                PathValidationStatus::InvalidKeyUsage
+            )))
+        )
+    };
+    assert!(refused(env.vet_certificate(
+        &cert,
+        KeyUse::Signing,
+        &settings()
+    )));
+    assert!(refused(block_on(env.vet_certificate_async(
+        &cert,
+        KeyUse::Signing,
+        &settings(),
+        &mut certval::NoFetcher,
+    ))));
+}
+
+/// Answers every fetch with one certificate, recording the URIs it was asked for.
+struct OneCertificateFetcher {
+    certificate: Vec<u8>,
+    uris: Vec<String>,
+}
+
+impl certval::CertificateFetcher for OneCertificateFetcher {
+    async fn fetch(
+        &mut self,
+        _pe: &certval::PkiEnvironment,
+        uris: &[String],
+        cert_source: &mut certval::CertSource,
+    ) -> certval::Result<()> {
+        use certval::CertVector as _;
+        self.uris.extend_from_slice(uris);
+        cert_source.push(certval::CertFile {
+            filename: "fetched".into(),
+            bytes: self.certificate.clone(),
+        });
+        Ok(())
+    }
+}
+
+/// An environment holding the only reference to a PkiEnvironment that trusts `anchor` and has
+/// no certificate source.
+fn async_environment(anchor: &Ca) -> CmsEnvironment {
+    let mut env = CmsEnvironment::new();
+    env.set_pki_environment(Arc::new(anchored_pki_environment(anchor)));
+    env
+}
+
+fn verify_async(
+    env: &mut CmsEnvironment,
+    ci: &ContentInfo,
+    fetcher: &mut impl certval::CertificateFetcher,
+) -> Result<certval_cms::VerifiedSignedData, Error> {
+    block_on(env.verify_signed_data_async(
+        ci,
+        None,
+        Some(&settings()),
+        SignerPolicy::AllMustVerify,
+        fetcher,
+    ))
+}
+
+#[test]
+fn async_verification_fetches_an_intermediate_neither_the_message_nor_the_environment_holds() {
+    let root = Ca::new("CN=root CA");
+    let intermediate = root.intermediate("CN=intermediate CA");
+    let signatory = rsa_signatory_with(
+        &intermediate,
+        31,
+        vec![
+            key_usage(KeyUsages::DigitalSignature),
+            ca_issuers("http://example.test/intermediate.der"),
+        ],
+    );
+    let ci = SignedDataBuilder::new(MESSAGE)
+        .add_signer(Signer::explicit(&signatory.credential()))
+        .build(&environment(&root, &[]))
+        .unwrap()
+        .content_info;
+
+    // Synchronously, nothing holds the intermediate, so there is no path.
+    assert!(environment(&root, &[])
+        .verify_signed_data(&ci, None, Some(&settings()), SignerPolicy::AllMustVerify)
+        .is_err());
+
+    // Asynchronously, it is fetched from the signer's AIA.
+    let mut env = async_environment(&root);
+    let mut fetcher = OneCertificateFetcher {
+        certificate: intermediate.cert.to_der().unwrap(),
+        uris: vec![],
+    };
+    let verified = verify_async(&mut env, &ci, &mut fetcher).unwrap();
+    assert_eq!(fetcher.uris, vec!["http://example.test/intermediate.der"]);
+    assert!(matches!(
+        verified.verified_signers[0].vetting,
+        Vetting::Validated(_)
+    ));
+}
+
+#[test]
+fn async_verification_adds_the_ca_certificates_the_message_carries() {
+    let root = Ca::new("CN=root CA");
+    let intermediate = root.intermediate("CN=intermediate CA");
+    let signatory = rsa_signatory(&intermediate, 32);
+    let ci = SignedDataBuilder::new(MESSAGE)
+        .add_signer(Signer::explicit(&signatory.credential()))
+        .add_certificate(intermediate.cert.clone())
+        .build(&environment(&root, &[]))
+        .unwrap()
+        .content_info;
+
+    let mut env = async_environment(&root);
+    let verified = verify_async(&mut env, &ci, &mut certval::NoFetcher).unwrap();
+    assert!(matches!(
+        verified.verified_signers[0].vetting,
+        Vetting::Validated(_)
+    ));
+    // The intermediate went into the PkiEnvironment's certificate source, where it stays, rather
+    // than being reported.
+    assert!(verified.verified_signers[0]
+        .message_ca_certificates
+        .is_empty());
+    assert_eq!(
+        env.pki_environment()
+            .unwrap()
+            .certificate_source()
+            .map(certval::CertVector::len),
+        Some(1)
+    );
+}
+
+#[test]
+fn async_verification_refuses_a_key_usage_without_building() {
+    let root = Ca::new("CN=root CA");
+    let intermediate = root.intermediate("CN=intermediate CA");
+    let signatory = rsa_signatory_with(
+        &intermediate,
+        33,
+        vec![
+            key_usage(KeyUsages::KeyEncipherment),
+            ca_issuers("http://example.test/intermediate.der"),
+        ],
+    );
+    let ci = SignedDataBuilder::new(MESSAGE)
+        .add_signer(Signer::explicit(&signatory.credential()))
+        .build(&environment(&root, &[]))
+        .unwrap()
+        .content_info;
+
+    let mut env = async_environment(&root);
+    let mut fetcher = OneCertificateFetcher {
+        certificate: intermediate.cert.to_der().unwrap(),
+        uris: vec![],
+    };
+    let error = verify_async(&mut env, &ci, &mut fetcher).unwrap_err();
+    assert!(matches!(
+        error,
+        Error::Certval(certval::Error::PathValidation(
+            PathValidationStatus::InvalidKeyUsage
+        ))
+    ));
+    // Nothing was fetched: the key usage was checked before building.
+    assert!(fetcher.uris.is_empty());
+}
+
+#[test]
+fn async_verification_refuses_a_shared_pki_environment() {
+    let root = Ca::new("CN=root CA");
+    let signatory = rsa_signatory(&root, 34);
+    let ci = SignedDataBuilder::new(MESSAGE)
+        .add_signer(Signer::explicit(&signatory.credential()))
+        .build(&environment(&root, &[]))
+        .unwrap()
+        .content_info;
+
+    let mut env = async_environment(&root);
+    let _shared = env.pki_environment().unwrap().clone();
+    // Vetting changes the PkiEnvironment, which another reference prevents.
+    assert!(matches!(
+        verify_async(&mut env, &ci, &mut certval::NoFetcher),
+        Err(Error::PkiEnvironmentShared)
+    ));
+    // Without settings nothing is changed, so sharing is no obstacle.
+    let verified = block_on(env.verify_signed_data_async(
+        &ci,
+        None,
+        None,
+        SignerPolicy::AllMustVerify,
+        &mut certval::NoFetcher,
+    ))
+    .unwrap();
+    assert!(matches!(
+        verified.verified_signers[0].vetting,
+        Vetting::NotPerformed
+    ));
+}
+
+/// A signing credential source holding one credential, returned for a lookup that identifies its
+/// certificate.
+struct SingleSigningCredential(certval_cms::SharedSigningCredential);
+
+impl SingleSigningCredential {
+    fn new(credential: certval_cms::SharedSigningCredential) -> Self {
+        Self(credential)
+    }
+}
+
+impl certval_cms::SigningCredentialSource for SingleSigningCredential {
+    fn find_signing_credentials(
+        &self,
+        _env: &certval_cms::CmsEnvironment,
+        lookup: certval_cms::SigningCredentialLookup<'_>,
+    ) -> certval_cms::Result<Vec<certval_cms::SharedSigningCredential>> {
+        Ok(if lookup.matches(self.0.certificate()) {
+            vec![self.0.clone()]
+        } else {
+            vec![]
+        })
+    }
 }

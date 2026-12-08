@@ -130,6 +130,12 @@ pub struct Ca {
 impl Ca {
     /// A root CA, with a self-signed certificate.
     pub fn new(name: &str) -> Self {
+        Self::with_extensions(name, ca_extensions())
+    }
+
+    /// A root CA whose self-signed certificate carries `extensions`, e.g. a basic constraints
+    /// extension with a path length constraint.
+    pub fn with_extensions(name: &str, extensions: Vec<Extension>) -> Self {
         let key = p256::ecdsa::SigningKey::from(p256::SecretKey::generate_from_rng(&mut rng()));
         let name = Name::from_str(name).unwrap();
         let spki = key.verifying_key().to_public_key_der().unwrap();
@@ -139,7 +145,7 @@ impl Ca {
             &name,
             spki.as_bytes(),
             1,
-            ca_extensions(),
+            extensions,
             true,
             day(),
         );
@@ -245,6 +251,36 @@ pub fn settings() -> CertificationPathSettings {
     let mut cps = CertificationPathSettings::default();
     cps.set_check_revocation_status(false);
     cps
+}
+
+/// An authority information access extension naming `uri` as where the issuer's certificate is.
+pub fn ca_issuers(uri: &str) -> Extension {
+    use x509_cert::ext::pkix::{name::GeneralName, AccessDescription, AuthorityInfoAccessSyntax};
+    extension(
+        const_oid::db::rfc5912::ID_PE_AUTHORITY_INFO_ACCESS,
+        false,
+        &AuthorityInfoAccessSyntax(vec![AccessDescription {
+            access_method: const_oid::db::rfc5912::ID_AD_CA_ISSUERS,
+            access_location: GeneralName::UniformResourceIdentifier(
+                der::asn1::Ia5String::new(uri).unwrap(),
+            ),
+        }]),
+    )
+}
+
+/// A PkiEnvironment trusting `anchor` and holding no certificate source, for
+/// `verify_signed_data_async`, which sets the one building fetches into.
+pub fn anchored_pki_environment(anchor: &Ca) -> PkiEnvironment {
+    let mut pe = PkiEnvironment::default();
+    pe.populate_5280_pki_environment();
+    let mut anchors = TaSource::new();
+    anchors.push(CertFile {
+        filename: "anchor".into(),
+        bytes: anchor.cert.to_der().unwrap(),
+    });
+    anchors.initialize().unwrap();
+    pe.add_trust_anchor_source(Box::new(anchors));
+    pe
 }
 
 /// A PkiEnvironment trusting `anchor`, with `intermediates` in a certificate source.

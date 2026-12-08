@@ -26,6 +26,9 @@ pub enum Error {
     NoMatchingSigner,
     /// Vetting was asked for, with settings, but the environment holds no `PkiEnvironment`.
     NoPkiEnvironment,
+    /// Mutable access to the `PkiEnvironment` could not be had because its `Arc` has other
+    /// references. The asynchronous functions need it, since they change the `PkiEnvironment`.
+    PkiEnvironmentShared,
     /// certval reported a failure: no valid certification path, a key usage that does not permit
     /// the use, or a signature that did not verify. The error says which.
     Certval(certval::Error),
@@ -44,6 +47,9 @@ impl fmt::Display for Error {
             Error::NoPkiEnvironment => {
                 f.write_str("vetting was asked for, but no PkiEnvironment is set")
             }
+            Error::PkiEnvironmentShared => f.write_str(
+                "could not get mutable access to the PkiEnvironment: its Arc has other references",
+            ),
             Error::Certval(e) => write!(f, "{e}"),
             Error::NoMatchingRecipient => {
                 f.write_str("no recipient of the message matches an available credential")

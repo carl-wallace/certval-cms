@@ -8,7 +8,9 @@
 
 use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
 
-use certval::{CertificationPathSettings, PkiEnvironment};
+use certval::{
+    CertFile, CertVector, CertificateFetcher, CertificationPathSettings, PkiEnvironment,
+};
 use cms::{
     cert::CertificateChoices,
     content_info::CmsVersion,
@@ -44,7 +46,7 @@ use crate::environment_traits::SignerCertificateSource;
 use crate::error::{Error, Result};
 use crate::ess::SigningCertificateV2;
 use crate::signed::{signature_algorithm_digest, signer_matches};
-use crate::vetting::{KeyUse, Vetting};
+use crate::vetting::{is_ca, KeyUse, Vetting};
 
 /// Where a signer's certificate came from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,13 +59,27 @@ pub enum CertificateOrigin {
 }
 
 /// Which signers must verify for a SignedData to verify.
+///
+/// Signers are checked one at a time, in SignerInfo order, each signature verified and then, with
+/// settings, its certificate vetted, and checking stops as soon as the policy is decided. In a DER
+/// message SignerInfos is a SET OF, ordered by encoding rather than by the signer's choice.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum SignerPolicy {
-    /// Every signer.
-    All,
-    /// At least one signer; the others' failures are reported.
-    Any,
+    /// Every signer must verify. Checking stops at the first that fails, whose error is returned.
+    AllMustVerify,
+    /// At least one signer must verify. Checking stops at the first that verifies; the failures
+    /// before it are reported in [`VerifiedSignedData::failed`], and the signers after it, left
+    /// unchecked, are listed in [`VerifiedSignedData::unchecked`]. When none verifies, the first
+    /// failure is returned.
+    FirstValid,
+    /// Every signer is checked and reported, and nothing about the signers fails the message: the
+    /// result is `Ok` even when no signer verified, with each signer in either
+    /// [`VerifiedSignedData::verified_signers`] or [`VerifiedSignedData::failed`]. `Ok` therefore
+    /// does not mean the message verified; this is for diagnostics, and a caller wanting a verdict
+    /// uses [`AllMustVerify`](Self::AllMustVerify) or [`FirstValid`](Self::FirstValid). A message
+    /// that cannot be read, or that has no signers, is still an error.
+    ReportAll,
 }
 
 /// A signer whose signature verified.
@@ -93,10 +109,104 @@ pub struct VerifiedSignedData {
     pub content_type: ObjectIdentifier,
     /// The content: the encapsulated content, or the detached content that was supplied.
     pub content: Vec<u8>,
-    /// The signers that verified, in the order of their SignerInfos.
-    pub signers: Vec<VerifiedSigner>,
-    /// Under [`SignerPolicy::Any`], the signers that did not verify, with why.
+    /// The signers that verified, in the order of their SignerInfos. Under
+    /// [`SignerPolicy::ReportAll`] it may be empty.
+    pub verified_signers: Vec<VerifiedSigner>,
+    /// Under [`SignerPolicy::FirstValid`] and [`SignerPolicy::ReportAll`], the signers that did not
+    /// verify, with why.
     pub failed: Vec<(SignerIdentifier, Error)>,
+    /// Under [`SignerPolicy::FirstValid`], the signers after the one that verified, which were not
+    /// checked. Empty under the other policies.
+    pub unchecked: Vec<SignerIdentifier>,
+}
+
+/// A SignedData read for verification: what every signer's check shares, read once.
+struct PreparedSignedData {
+    signer_infos: Vec<SignerInfo>,
+    content_type: ObjectIdentifier,
+    content: Vec<u8>,
+    message_certs: Vec<Certificate>,
+}
+
+/// The content's digest under each digest algorithm a signer has used so far, so that signers
+/// sharing an algorithm hash the content once.
+#[derive(Default)]
+struct ContentDigests(Vec<(ObjectIdentifier, Vec<u8>)>);
+
+impl ContentDigests {
+    /// The digest of `content` with `alg`, computed by `pe` the first time `alg` is asked for.
+    fn get(
+        &mut self,
+        pe: &PkiEnvironment,
+        alg: &AlgorithmIdentifierOwned,
+        content: &[u8],
+    ) -> Result<&[u8]> {
+        let index = match self.0.iter().position(|(oid, _)| *oid == alg.oid) {
+            Some(index) => index,
+            None => {
+                self.0.push((alg.oid, hash(pe, alg, content)?));
+                self.0.len() - 1
+            }
+        };
+        Ok(&self.0[index].1)
+    }
+}
+
+/// The signers checked so far under a [`SignerPolicy`].
+struct PolicyResults {
+    policy: SignerPolicy,
+    verified_signers: Vec<VerifiedSigner>,
+    failed: Vec<(SignerIdentifier, Error)>,
+}
+
+impl PolicyResults {
+    fn new(policy: SignerPolicy) -> Self {
+        Self {
+            policy,
+            verified_signers: vec![],
+            failed: vec![],
+        }
+    }
+
+    /// Records one signer's result. Returns whether checking stops here, or, under
+    /// [`SignerPolicy::AllMustVerify`], the failure that fails the message.
+    fn record(&mut self, sid: &SignerIdentifier, result: Result<VerifiedSigner>) -> Result<bool> {
+        match result {
+            Ok(verified) => {
+                self.verified_signers.push(verified);
+                Ok(self.policy == SignerPolicy::FirstValid)
+            }
+            Err(e) => {
+                if self.policy == SignerPolicy::AllMustVerify {
+                    Err(e)
+                } else {
+                    self.failed.push((sid.clone(), e));
+                    Ok(false)
+                }
+            }
+        }
+    }
+
+    /// The result, once checking has stopped: the first failure when no signer verified, except
+    /// under [`SignerPolicy::ReportAll`], which reports. Every signer checked was recorded as
+    /// verified or failed, so those not checked are the rest.
+    fn finish(mut self, prepared: PreparedSignedData) -> Result<VerifiedSignedData> {
+        if self.verified_signers.is_empty() && self.policy != SignerPolicy::ReportAll {
+            let (_, first) = self.failed.remove(0);
+            return Err(first);
+        }
+        let checked = self.verified_signers.len() + self.failed.len();
+        Ok(VerifiedSignedData {
+            unchecked: prepared.signer_infos[checked..]
+                .iter()
+                .map(|signer| signer.sid.clone())
+                .collect(),
+            content_type: prepared.content_type,
+            content: prepared.content,
+            verified_signers: self.verified_signers,
+            failed: self.failed,
+        })
+    }
 }
 
 /// The certificates carried by a SignedData with no signers, e.g. the certificates-only message a
@@ -154,6 +264,36 @@ fn econtent(content_info: &ContentInfo) -> Result<Option<Vec<u8>>> {
         .encap_content_info
         .econtent
         .map(|econtent| econtent.as_bytes().to_vec()))
+}
+
+/// Adds the CA certificates among `message_certs` that `pe`'s certificate source does not hold to
+/// that source, setting a source if `pe` has none. Partial paths are found again when anything was
+/// added.
+fn add_message_ca_certificates(
+    pe: &mut PkiEnvironment,
+    settings: &CertificationPathSettings,
+    message_certs: &[Certificate],
+) -> Result<()> {
+    let mut source = pe.take_certificate_source().unwrap_or_default();
+    let held: Vec<Vec<u8>> = source.get_buffers().into_iter().map(|b| b.bytes).collect();
+    let mut added: Vec<Vec<u8>> = vec![];
+    for cert in message_certs.iter().filter(|c| is_ca(c)) {
+        let der = cert.to_der()?;
+        if held.contains(&der) || added.contains(&der) {
+            continue;
+        }
+        source.push(CertFile {
+            filename: format!("SignedData certificate {}", added.len() + 1),
+            bytes: der.clone(),
+        });
+        added.push(der);
+    }
+    if !added.is_empty() {
+        source.initialize(settings)?;
+        source.find_all_partial_paths(pe, settings);
+    }
+    pe.set_certificate_source(source);
+    Ok(())
 }
 
 fn certificates(signed_data: &SignedData) -> Vec<Certificate> {
@@ -275,18 +415,23 @@ impl CmsEnvironment {
         Err(Error::NoMatchingSigner)
     }
 
-    /// Verifies one SignerInfo over `content`, of type `content_type`.
-    fn verify_signer(
+    /// Verifies `signer`'s signature, one of `prepared`'s SignerInfos, with the `PkiEnvironment`'s
+    /// providers, taking the content's digest from `digests`. The signer's certificate is not
+    /// vetted.
+    fn verify_signer_info(
         &self,
+        prepared: &PreparedSignedData,
         signer: &SignerInfo,
-        content_type: ObjectIdentifier,
-        content: &[u8],
-        message_certs: &[Certificate],
-        settings: Option<&CertificationPathSettings>,
+        digests: &mut ContentDigests,
     ) -> Result<VerifiedSigner> {
-        let pe = self.pki_environment().ok_or(Error::NoPkiEnvironment)?;
+        let pe = self
+            .pki_environment()
+            .map(|pe| pe.as_ref())
+            .ok_or(Error::NoPkiEnvironment)?;
+        let content_type = prepared.content_type;
+        let content = &prepared.content;
         let (certificate, certificate_origin) =
-            self.find_signer_certificate(&signer.sid, message_certs)?;
+            self.find_signer_certificate(&signer.sid, &prepared.message_certs)?;
 
         // RFC 5754, section 3: the digest algorithm is the one the signature algorithm uses, when
         // it uses one. The verifiers this crate interoperates with hash the signed attributes with
@@ -315,7 +460,7 @@ impl CmsEnvironment {
                 }
                 let digest =
                     OctetString::from_der(&single_value(attrs, ID_MESSAGE_DIGEST)?.to_der()?)?;
-                if hash(pe, &signer.digest_alg, content)? != digest.as_bytes() {
+                if digests.get(pe, &signer.digest_alg, content)? != digest.as_bytes() {
                     return Err(Error::Crypto(String::from(
                         "the message digest does not match the content",
                     )));
@@ -345,19 +490,51 @@ impl CmsEnvironment {
             e => Error::Certval(e),
         })?;
 
-        let (vetting, message_ca_certificates) = match settings {
-            Some(settings) => {
-                self.vet_with_candidates(&certificate, KeyUse::Signing, settings, message_certs)?
-            }
-            None => (Vetting::NotPerformed, vec![]),
-        };
         Ok(VerifiedSigner {
             sid: signer.sid.clone(),
             certificate,
             certificate_origin,
-            vetting,
+            vetting: Vetting::NotPerformed,
             signed_attributes: signer.signed_attrs.clone(),
-            message_ca_certificates,
+            message_ca_certificates: vec![],
+        })
+    }
+
+    /// Reads a SignedData for verification: its SignerInfos, its content (the encapsulated content,
+    /// or `detached_content` for a message without it) and the certificates it carries. No
+    /// signature is checked here; each signer is checked on its own with
+    /// [`verify_signer_info`](Self::verify_signer_info).
+    fn prepare_signed_data(
+        content_info: &ContentInfo,
+        detached_content: Option<&[u8]>,
+    ) -> Result<PreparedSignedData> {
+        let signed_data = signed_data(content_info)?;
+        if signed_data.signer_infos.0.is_empty() {
+            return Err(Error::InvalidInput(String::from(
+                "a SignedData with no signers; its certificates are read with certificates_only",
+            )));
+        }
+        let content_type = signed_data.encap_content_info.econtent_type;
+        let content = match (econtent(content_info)?, detached_content) {
+            (Some(econtent), None) => econtent,
+            (None, Some(content)) => content.to_vec(),
+            (None, None) => {
+                return Err(Error::InvalidInput(String::from(
+                    "the content is detached, and was not supplied",
+                )))
+            }
+            (Some(_), Some(_)) => {
+                return Err(Error::InvalidInput(String::from(
+                    "content supplied for a message that includes encapsulated content",
+                )))
+            }
+        };
+        let message_certs = certificates(&signed_data);
+        Ok(PreparedSignedData {
+            signer_infos: signed_data.signer_infos.0.into_vec(),
+            content_type,
+            content,
+            message_certs,
         })
     }
 
@@ -397,51 +574,84 @@ impl CmsEnvironment {
         settings: Option<&CertificationPathSettings>,
         policy: SignerPolicy,
     ) -> Result<VerifiedSignedData> {
-        let signed_data = signed_data(content_info)?;
-        if signed_data.signer_infos.0.is_empty() {
-            return Err(Error::InvalidInput(String::from(
-                "a SignedData with no signers; its certificates are read with certificates_only",
-            )));
+        let prepared = Self::prepare_signed_data(content_info, detached_content)?;
+        let mut digests = ContentDigests::default();
+        let mut results = PolicyResults::new(policy);
+        for signer_info in &prepared.signer_infos {
+            let result = match (
+                self.verify_signer_info(&prepared, signer_info, &mut digests),
+                settings,
+            ) {
+                (Ok(mut signer), Some(settings)) => self
+                    .vet_with_candidates(
+                        &signer.certificate,
+                        KeyUse::Signing,
+                        settings,
+                        &prepared.message_certs,
+                    )
+                    .map(|(vetting, message_ca_certificates)| {
+                        signer.vetting = vetting;
+                        signer.message_ca_certificates = message_ca_certificates;
+                        signer
+                    }),
+                (result, _) => result,
+            };
+            if results.record(&signer_info.sid, result)? {
+                break;
+            }
         }
-        let content_type = signed_data.encap_content_info.econtent_type;
-        let content = match (econtent(content_info)?, detached_content) {
-            (Some(econtent), None) => econtent,
-            (None, Some(content)) => content.to_vec(),
-            (None, None) => {
-                return Err(Error::InvalidInput(String::from(
-                    "the content is detached, and was not supplied",
-                )))
-            }
-            (Some(_), Some(_)) => {
-                return Err(Error::InvalidInput(String::from(
-                    "content supplied for a message that carries its own",
-                )))
-            }
-        };
-        let message_certs = certificates(&signed_data);
+        results.finish(prepared)
+    }
 
-        let mut signers = vec![];
-        let mut failed = vec![];
-        for signer in signed_data.signer_infos.0.iter() {
-            match self.verify_signer(signer, content_type, &content, &message_certs, settings) {
-                Ok(verified) => signers.push(verified),
-                Err(e) => {
-                    if policy == SignerPolicy::All {
-                        return Err(e);
-                    }
-                    failed.push((signer.sid.clone(), e));
-                }
+    /// Verifies a SignedData as [`verify_signed_data`](Self::verify_signed_data) does, with each
+    /// signer's certificate vetted by [`vet_certificate_async`](Self::vet_certificate_async):
+    /// issuers the `PkiEnvironment`'s certificate source lacks are retrieved with `fetcher`, and
+    /// under certval's `remote` feature revocation is checked over the network as the settings ask.
+    ///
+    /// With `settings`, the `PkiEnvironment` is changed, so this environment must hold the only
+    /// reference to it ([`Error::PkiEnvironmentShared`] otherwise): the CA certificates the message
+    /// carries are added to its certificate source, a source being set if it has none, and stay
+    /// there, as do the issuers fetched, so [`VerifiedSigner::message_ca_certificates`] is empty.
+    /// Without settings, nothing is vetted and nothing is changed.
+    pub async fn verify_signed_data_async<F: CertificateFetcher>(
+        &mut self,
+        content_info: &ContentInfo,
+        detached_content: Option<&[u8]>,
+        settings: Option<&CertificationPathSettings>,
+        policy: SignerPolicy,
+        fetcher: &mut F,
+    ) -> Result<VerifiedSignedData> {
+        let prepared = Self::prepare_signed_data(content_info, detached_content)?;
+        let mut digests = ContentDigests::default();
+        let mut results = PolicyResults::new(policy);
+
+        // add certs from the message to the certificate source used by the builder
+        if let Some(settings) = settings {
+            add_message_ca_certificates(
+                self.pki_environment_mut()?,
+                settings,
+                &prepared.message_certs,
+            )?;
+        }
+
+        for signer_info in &prepared.signer_infos {
+            let result = match (
+                self.verify_signer_info(&prepared, signer_info, &mut digests),
+                settings,
+            ) {
+                (Ok(mut signer), Some(settings)) => self
+                    .vet_certificate_async(&signer.certificate, KeyUse::Signing, settings, fetcher)
+                    .await
+                    .map(|vetting| {
+                        signer.vetting = vetting;
+                        signer
+                    }),
+                (result, _) => result,
+            };
+            if results.record(&signer_info.sid, result)? {
+                break;
             }
         }
-        if signers.is_empty() {
-            let (_, first) = failed.remove(0);
-            return Err(first);
-        }
-        Ok(VerifiedSignedData {
-            content_type,
-            content,
-            signers,
-            failed,
-        })
+        results.finish(prepared)
     }
 }

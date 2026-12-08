@@ -15,8 +15,7 @@ use certval_cms::{
     unpad_pkcs1v15, AuthEnvelopedDataBuilder, CmsEnvironment, ContentEncryptionAlgorithm,
     CredentialOrigin, EnvelopedDataBuilder, Error, GcmParameters, KdfAlgorithm, KemRecipient,
     KeyAgreeRecipient, KeyAgreementAlgorithm, KeyTransRecipient, KeyTransportAlgorithm,
-    KeyWrapAlgorithm, RecipientCredential, RecipientInfoBuilder, SingleRecipientCredential,
-    SoftwareRecipientKey,
+    KeyWrapAlgorithm, RecipientCredential, RecipientInfoBuilder, SoftwareRecipientKey,
 };
 use cms::{
     cert::x509::attr::Attribute, content_info::ContentInfo, enveloped_data::RecipientIdentifier,
@@ -1121,4 +1120,24 @@ fn ml_kem_private_keys_are_read_in_all_three_forms() {
         SoftwareRecipientKey::from_pkcs8_der(cert, &ml_kem_pkcs8(&mismatched)),
         Err(Error::InvalidInput(_))
     ));
+}
+
+/// A recipient credential source holding one credential, returned for an identifier that names its
+/// certificate.
+struct SingleRecipientCredential(certval_cms::SharedRecipientCredential);
+
+impl SingleRecipientCredential {
+    fn new(credential: certval_cms::SharedRecipientCredential) -> Self {
+        Self(credential)
+    }
+}
+
+impl certval_cms::RecipientCredentialSource for SingleRecipientCredential {
+    fn find_recipient_credential(
+        &self,
+        _env: &certval_cms::CmsEnvironment,
+        rid: &cms::enveloped_data::RecipientIdentifier,
+    ) -> certval_cms::Result<Option<certval_cms::SharedRecipientCredential>> {
+        Ok(certval_cms::recipient_matches(rid, self.0.certificate()).then(|| self.0.clone()))
+    }
 }

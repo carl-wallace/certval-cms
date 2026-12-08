@@ -16,7 +16,7 @@ use crate::content::{decrypt_content_rust_crypto, encrypt_content_rust_crypto};
 
 use crate::environment_traits::{
     ContentEncryptionOutput, DecryptContent, EncryptContent, EncryptKem, EncryptKeyAgreement,
-    EncryptKeyTransport, KemOutput, KeyAgreeOutput, RecipientCertificateSource,
+    EncryptKeyTransport, KemOutput, KeyAgreeOutput, KeyTransportOutput, RecipientCertificateSource,
     RecipientCredentialSource, SharedRecipientCredential, SignerCertificateSource,
     SigningCredentialSource,
 };
@@ -72,6 +72,61 @@ fn first_answer<C: ?Sized, T>(
 /// The environment may also hold a shared certval [`PkiEnvironment`], which vets recipients'
 /// certificates when an operation is given settings to vet them with; see
 /// [`vet_certificate`](Self::vet_certificate).
+///
+/// # Example
+///
+/// ```
+/// use certval_cms::{
+///     CmsEnvironment, ContentEncryptionAlgorithm, EnvelopedDataBuilder, KeyTransRecipient,
+///     KeyTransportAlgorithm, SignedDataBuilder, Signer, SignerPolicy,
+/// };
+/// # use std::sync::Arc;
+/// # use certval::{CertificationPathSettings, PkiEnvironment};
+/// # use certval_cms::{RecipientCredential, SigningCredential};
+/// # use x509_cert::Certificate;
+/// # fn example(
+/// #     pki_environment: Arc<PkiEnvironment>,
+/// #     recipient_cert: &Certificate,
+/// #     recipient_key: &dyn RecipientCredential,
+/// #     signing_key: &dyn SigningCredential,
+/// #     settings: &CertificationPathSettings,
+/// # ) -> certval_cms::Result<()> {
+/// # let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+///
+/// // Cryptographic operations are handled by providers in the order they are registered.
+/// // In some cases, a platform provider would be registered first, with a software implementation
+/// // used as a fallback.
+/// let mut env = CmsEnvironment::new();
+/// env.populate_software();
+/// env.set_pki_environment(pki_environment);
+///
+/// // The recipient's key transport goes through the environment, as the content encryption does.
+/// // No settings, so the certificate is not vetted; with settings, the environment's PkiEnvironment
+/// // would validate it first.
+/// let recipient = KeyTransRecipient::from_certificate(
+///     &env,
+///     recipient_cert,
+///     None,
+///     KeyTransportAlgorithm::RsaOaepSha256,
+/// )?;
+/// let content_info = EnvelopedDataBuilder::new(b"message", ContentEncryptionAlgorithm::Aes256Cbc)?
+///     .add_recipient(recipient)
+///     .build_content_info(&env, &mut rng)?;
+///
+/// // The recipient's private key is a credential, here passed directly; a registered source would
+/// // otherwise find it by the recipient identifier.
+/// let decrypted = env.decrypt_enveloped_data(&content_info, Some(recipient_key))?;
+///
+/// // Signing and verifying, the signer's certificate vetted with `settings`.
+/// let signed = SignedDataBuilder::new(b"message")
+///     .add_signer(Signer::explicit(signing_key))
+///     .build(&env)?;
+/// let verified =
+///     env.verify_signed_data(&signed.content_info, None, Some(settings), SignerPolicy::AllMustVerify)?;
+/// # let _ = (decrypted, verified);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Default)]
 pub struct CmsEnvironment {
     pub(crate) pki_environment: Option<Arc<PkiEnvironment>>,
@@ -213,7 +268,7 @@ impl CmsEnvironment {
         alg: KeyTransportAlgorithm,
         spki: &SubjectPublicKeyInfoOwned,
         cek: &[u8],
-    ) -> Result<Vec<u8>> {
+    ) -> Result<KeyTransportOutput> {
         first_answer(&self.encrypt_key_transport_callbacks, |c| {
             c.encrypt_key_transport(self, alg, spki, cek)
         })

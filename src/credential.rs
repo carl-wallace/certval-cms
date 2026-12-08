@@ -1,10 +1,12 @@
 //! Credentials: the private keys that decrypt, and the sources that find them.
 //!
-//! A [`RecipientCredential`] holds one private key, wherever it lives (a token, a platform key
-//! store, a hardware security module, software), and performs a recipient type's whole operation
-//! with it. A [`RecipientCredentialSource`] is a store of such keys, e.g. a certificate store or a
-//! key chain holding many, and finds the one a recipient identifier names. Sources are registered
-//! on a [`CmsEnvironment`]; a single credential can also be passed to a decryption directly.
+//! A [`RecipientCredential`](crate::RecipientCredential) holds one private key, wherever it lives
+//! (a token, a platform key store, a hardware security module, software), and performs a recipient
+//! type's whole operation with it. A
+//! [`RecipientCredentialSource`](crate::RecipientCredentialSource) is a store of such keys, e.g. a
+//! certificate store or a key chain holding many, and finds the one a recipient identifier names.
+//! Sources are registered on a [`CmsEnvironment`](crate::CmsEnvironment); a single credential can
+//! also be passed to a decryption directly.
 
 use alloc::{string::String, vec::Vec};
 
@@ -22,43 +24,7 @@ use x509_cert::{
 };
 use zeroize::Zeroizing;
 
-use crate::environment::CmsEnvironment;
-use crate::environment_traits::{
-    RecipientCredential, RecipientCredentialSource, SharedRecipientCredential,
-};
 use crate::error::{Error, Result};
-
-/// A source holding one credential, which it returns for an identifier that names its
-/// certificate.
-pub struct SingleRecipientCredential(SharedRecipientCredential);
-
-impl core::fmt::Debug for SingleRecipientCredential {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("SingleRecipientCredential")
-            .field(
-                "subject",
-                &format_args!("{}", self.0.certificate().tbs_certificate().subject()),
-            )
-            .finish()
-    }
-}
-
-impl SingleRecipientCredential {
-    /// A source for `credential` alone.
-    pub fn new(credential: SharedRecipientCredential) -> Self {
-        Self(credential)
-    }
-}
-
-impl RecipientCredentialSource for SingleRecipientCredential {
-    fn find_recipient_credential(
-        &self,
-        _env: &CmsEnvironment,
-        rid: &RecipientIdentifier,
-    ) -> Result<Option<SharedRecipientCredential>> {
-        Ok(recipient_matches(rid, self.0.certificate()).then(|| self.0.clone()))
-    }
-}
 
 /// Where the credential that performed an operation came from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -134,8 +100,9 @@ pub fn recipient_matches(rid: &RecipientIdentifier, cert: &Certificate) -> bool 
 }
 
 /// Removes RSAES-PKCS1-v1_5 encryption padding (RFC 8017, section 7.2.2) from `em`, the output of
-/// a raw RSA decryption with a `k`-octet modulus, for a [`RecipientCredential`] whose key holder
-/// performs only the RSA operation.
+/// a raw RSA decryption with a `k`-octet modulus, for a
+/// [`RecipientCredential`](crate::RecipientCredential) whose key holder performs only the RSA
+/// operation.
 ///
 /// The padding is examined in constant time, and every malformed encoding is the same
 /// [`Error::Crypto`]. What remains observable, whether the padding was valid at all, is not an

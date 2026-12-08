@@ -1,15 +1,13 @@
 # certval-cms
 
-Cryptographic Message Syntax (CMS) support for [certval](https://github.com/carl-wallace/rust-pki).
+Cryptographic Message Syntax (CMS) processing support for [certval](https://github.com/carl-wallace/rust-pki).
 
 Builds, decrypts, signs and verifies EnvelopedData (RFC 5652), AuthEnvelopedData (RFC 5083) and
 SignedData (RFC 5652), for key transport, key agreement and KEM recipients. The crate does the
-message processing but does not fix the cryptography: every cryptographic operation goes through a
-plug point on a `CmsEnvironment`, the CMS counterpart of certval's `PkiEnvironment`, where
-implementations of that operation's interface are registered. A crypto provider registers its
-implementations so that the work is done by its own module, such as the platform's validated one,
-whether or not a given deployment uses it. The crate's software implementations are one more set,
-registered with `populate_software`, not a fixed default.
+message processing using customizable cryptographic modules. Every cryptographic operation goes through a
+plug point on a `CmsEnvironment`, the CMS counterpart of certval's `PkiEnvironment`. An application registers
+one or more crypto providers, such as a given platform's validated one. A set of crypto providers may provide
+complementary sets of algorithms. 
 
 | Plug point | Interface | Dispatch |
 |---|---|---|
@@ -20,70 +18,33 @@ registered with `populate_software`, not a fixed default.
 | A recipient's or signer's certificate | `RecipientCertificateSource`, `SignerCertificateSource` | per lookup |
 | Hashing, signature verification and certificate vetting | certval's `PkiEnvironment`, which the environment holds | per algorithm |
 
-Implementations per algorithm are offered a request in the order registered, and the first that
-does not return `Error::Unrecognized` answers. Credentials and certificates are found by identifier
-through the registered sources, or passed to an operation directly.
+Implementations are invoked in the order registered until one provides a definitive answer, i.e.,
+not `Error::Unrecognized`, or all providers have been consulted. Credentials and certificates are found by identifier
+through the registered sources.
 
-```rust
-use certval_cms::{
-    CmsEnvironment, ContentEncryptionAlgorithm, EnvelopedDataBuilder, KeyTransRecipient,
-    KeyTransportAlgorithm, SignedDataBuilder, Signer, SignerPolicy,
-};
-
-// Cryptographic operations are handled by providers in the order they are registered.
-// In some cases, a platform provider would be registered first, with a software implementation
-// used as a fallback.
-let mut env = CmsEnvironment::new();
-env.populate_software();
-env.set_pki_environment(pki_environment);
-
-// The recipient's key transport goes through the environment, as the content encryption does.
-// No settings, so the certificate is not vetted; with settings, the environment's PkiEnvironment
-// would validate it first.
-let recipient = KeyTransRecipient::from_certificate(
-    &env,
-    &recipient_cert,
-    None,
-    KeyTransportAlgorithm::RsaOaepSha256,
-)?;
-let content_info = EnvelopedDataBuilder::new(b"message", ContentEncryptionAlgorithm::Aes256Cbc)?
-    .add_recipient(recipient)
-    .build_content_info(&env, &mut rng)?;
-
-// The recipient's private key is a credential, here passed directly; a registered source would
-// otherwise find it by the recipient identifier.
-let decrypted = env.decrypt_enveloped_data(&content_info, Some(&recipient_key))?;
-
-// Signing and verifying, the signer's certificate vetted with `settings`.
-let signed = SignedDataBuilder::new(b"message")
-    .add_signer(Signer::explicit(&signing_key))
-    .build(&env)?;
-let verified =
-    env.verify_signed_data(&signed.content_info, None, Some(&settings), SignerPolicy::All)?;
-```
+An example that builds and decrypts EnvelopedData and signs and verifies SignedData is in the
+[`CmsEnvironment` documentation](https://docs.rs/certval-cms/latest/certval_cms/struct.CmsEnvironment.html#example).
 
 ## What is reused from the `cms` crate, and what is not
 
-The `cms` crate's builders do their cryptography in process with RustCrypto: its
+The `cms` crate's builders do their cryptography in process with RustCrypto. Its
 `EnvelopedDataBuilder` generates the content-encryption key and encrypts with AES-CBC only, its key
 transport recipient takes an `rsa` public key and does PKCS #1 v1.5 only, and its key agreement
 recipient is generic over RustCrypto curve, KDF and key wrap types. It has no AuthEnvelopedData or
-KEM recipient builder, and no decryption. Its one provider hook covers password recipients.
+KEM recipient builder, and no decryption.
 
-This crate reuses `cms`'s ASN.1 types unchanged and builds everything else itself: content
-encryption, and the key transport, key agreement and KEM recipients, which implement this crate's
-one-method `RecipientInfoBuilder` with their cryptography going through the environment. A
-recipient whose key management lies elsewhere implements the same trait and is added the same way,
-reaching no plug point. Signing in `cms` is already pluggable through
-`signature::Signer`, and `SignerCredential` adapts any such signer to this crate's signing.
-`CredentialSigner` goes the other way: it presents a `SigningKey` as a `signature::Signer`, with
-its public key as the verifying key, so that x509-cert's certificate, request and CRL builders and
-x509-ocsp's builders can sign with a key any provider holds. Every `SigningCredential` is a
-`SigningKey`, with its certificate's public key; a key with no certificate yet, such as a
-`SoftwareKey`, implements `SigningKey` alone, to sign its own certificate request or a self-signed
-root.
+This crate uses `cms`'s ASN.1 types unchanged but provides higher-level CMS support directly. 
+`RecipientInfoBuilder` supports content encryption, and the key transport, key agreement and KEM recipients 
+via cryptographic providers registered with the environment. 
 
-## Enveloping
+Signing in `cms` is already pluggable through `signature::Signer`, and `SignerCredential` adapts any such 
+signer to this crate's signing. `CredentialSigner` goes the other way: it presents a `SigningKey` as a 
+`signature::Signer`, with its public key as the verifying key, so that x509-cert's certificate, request and CRL 
+builders and x509-ocsp's builders can sign with a key any provider holds. Every `SigningCredential` is a
+`SigningKey` with its certificate's public key. A key that has no corresponding certificate, implements 
+`SigningKey` alone, to sign its own certificate request or a self-signed root.
+
+## EnvelopedData and AuthEnvelopedData
 
 | Recipient | Type | Algorithms |
 |---|---|---|
@@ -130,14 +91,13 @@ whichever its key holder does.
 
 `verify_signed_data` finds each signer's certificate among the message's certificates or through the
 sources, checks content-type, message-digest and signing-certificate-v2, verifies the signature with
-the `PkiEnvironment`, and vets the certificate when settings are given. Every signer must verify,
-or, with `SignerPolicy::Any`, at least one, the failures reported. Detached content is passed to it.
+the `PkiEnvironment`, and vets the certificate when settings are given. A `SignerPolicy` decides
+the outcome: `AllMustVerify`, every signer; `FirstValid`, at least one, stopping at the first that
+verifies; or `ReportAll`, every signer checked and reported without a verdict, for diagnostics.
+Detached content is passed to it.
 A SignedData with no signers is not verified; `certificates_only` reads its certificates. The
 signing-certificate attribute of RFC 2634, which identifies the certificate by its SHA-1 hash, and
 the policies field of signing-certificate-v2 are not processed.
-
-`unwrap_content_info` verifies and decrypts nested SignedData, EnvelopedData and AuthEnvelopedData,
-in either order, returning each layer's result and the innermost content.
 
 ## Certificate vetting
 

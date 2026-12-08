@@ -2,6 +2,46 @@
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html), except that
 an increase to the minimum supported Rust version is not treated as a breaking change.
 
+## [Unreleased]
+
+### Added
+- `CmsEnvironment::verify_signed_data_async` and `CmsEnvironment::vet_certificate_async`, which vet
+  with certval's `build_and_validate`: issuers the `PkiEnvironment`'s certificate source lacks are
+  retrieved with a caller-supplied `CertificateFetcher`, and, with certval's `remote` feature,
+  revocation is checked over the network as the settings ask. They take `&mut self`, since the
+  `PkiEnvironment` is changed: the message's CA certificates and the issuers fetched are added to its
+  certificate source. `Error::PkiEnvironmentShared` is returned when its `Arc` has other references.
+  The synchronous functions differ only in fetching nothing and checking revocation with local data.
+- `SignerPolicy::FirstValid`: verification stops at the first signer that verifies, and
+  `VerifiedSignedData::unchecked` lists the signers after it, which were not checked.
+
+### Changed
+- Synchronous vetting (`vet_certificate`, and `verify_signed_data` with settings) validates each path
+  with certval's `validate_one_path_local`, as the asynchronous functions do: through the
+  `PkiEnvironment`'s registered validators, with the trust anchor's constraints applied when the
+  settings enforce them.
+- `SignerPolicy::All` is renamed `AllMustVerify`, and `SignerPolicy::Any` is replaced by
+  `ReportAll`, which checks and reports every signer without a verdict: the result is `Ok` even when
+  no signer verified. `FirstValid` is the policy that requires at least one. A message that cannot be
+  read, or that has no signers, is still an error under every policy.
+- `VerifiedSignedData::signers` is renamed `verified_signers`.
+- SignedData verification checks one signer at a time, its signature and then, with settings, its
+  certificate, stopping once the policy is decided: under `SignerPolicy::AllMustVerify` at the first
+  failure, before later signers' signatures are checked. The content is hashed once per digest
+  algorithm rather than once per signer.
+- `BuiltSignedData`, what `SignedDataBuilder::build` returns, is renamed `SignedDataWithReport`.
+- `EncryptKeyTransport::encrypt_key_transport`, and `CmsEnvironment::encrypt_key_transport`, return a
+  `KeyTransportOutput` with an `encrypted_key` field rather than the bare encrypted key, as key
+  agreement and KEM return `KeyAgreeOutput` and `KemOutput`.
+
+### Removed
+- `CmsEnvironment::unwrap_content_info`, with `Unwrapped` and `Layer`. Nested content is processed by
+  calling `decrypt_enveloped_data` and `verify_signed_data` in turn, each inner structure placed back
+  in a ContentInfo of the type the enclosing layer gives.
+- `SingleSigningCredential` and `SingleRecipientCredential`, sources holding one credential. A single
+  key is passed to the operation directly (`Signer::explicit`, or the credential argument of
+  `decrypt_enveloped_data`); a source is for finding keys by identifier among many.
+
 ## [0.1.0-rc.2] - 2026-11-15
 
 ### Changed
