@@ -130,6 +130,12 @@ pub struct Ca {
 impl Ca {
     /// A root CA, with a self-signed certificate.
     pub fn new(name: &str) -> Self {
+        Self::with_extensions(name, ca_extensions())
+    }
+
+    /// A root CA whose self-signed certificate carries `extensions`, e.g. a basic constraints
+    /// extension with a path length constraint.
+    pub fn with_extensions(name: &str, extensions: Vec<Extension>) -> Self {
         let key = p256::ecdsa::SigningKey::from(p256::SecretKey::generate_from_rng(&mut rng()));
         let name = Name::from_str(name).unwrap();
         let spki = key.verifying_key().to_public_key_der().unwrap();
@@ -139,7 +145,7 @@ impl Ca {
             &name,
             spki.as_bytes(),
             1,
-            ca_extensions(),
+            extensions,
             true,
             day(),
         );

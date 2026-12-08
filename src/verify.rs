@@ -606,7 +606,7 @@ impl CmsEnvironment {
     /// Verifies a SignedData as [`verify_signed_data`](Self::verify_signed_data) does, with each
     /// signer's certificate vetted by [`vet_certificate_async`](Self::vet_certificate_async):
     /// issuers the `PkiEnvironment`'s certificate source lacks are retrieved with `fetcher`, and
-    /// under certval's `std` feature revocation is checked over the network as the settings ask.
+    /// under certval's `remote` feature revocation is checked over the network as the settings ask.
     ///
     /// With `settings`, the `PkiEnvironment` is changed, so this environment must hold the only
     /// reference to it ([`Error::PkiEnvironmentShared`] otherwise): the CA certificates the message

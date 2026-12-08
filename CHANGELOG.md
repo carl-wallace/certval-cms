@@ -5,10 +5,21 @@ an increase to the minimum supported Rust version is not treated as a breaking c
 ## [Unreleased]
 
 ### Added
+- `CmsEnvironment::verify_signed_data_async` and `CmsEnvironment::vet_certificate_async`, which vet
+  with certval's `build_and_validate`: issuers the `PkiEnvironment`'s certificate source lacks are
+  retrieved with a caller-supplied `CertificateFetcher`, and, with certval's `remote` feature,
+  revocation is checked over the network as the settings ask. They take `&mut self`, since the
+  `PkiEnvironment` is changed: the message's CA certificates and the issuers fetched are added to its
+  certificate source. `Error::PkiEnvironmentShared` is returned when its `Arc` has other references.
+  The synchronous functions differ only in fetching nothing and checking revocation with local data.
 - `SignerPolicy::FirstValid`: verification stops at the first signer that verifies, and
   `VerifiedSignedData::unchecked` lists the signers after it, which were not checked.
 
 ### Changed
+- Synchronous vetting (`vet_certificate`, and `verify_signed_data` with settings) validates each path
+  with certval's `validate_one_path_local`, as the asynchronous functions do: through the
+  `PkiEnvironment`'s registered validators, with the trust anchor's constraints applied when the
+  settings enforce them.
 - `SignerPolicy::All` is renamed `AllMustVerify`, and `SignerPolicy::Any` is replaced by
   `ReportAll`, which checks and reports every signer without a verdict: the result is `Ok` even when
   no signer verified. `FirstValid` is the policy that requires at least one. A message that cannot be

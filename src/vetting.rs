@@ -10,10 +10,9 @@ use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::fmt;
 
 use certval::{
-    build_and_validate, check_revocation_local, validate_path_rfc5280, CertificateFetcher,
-    CertificationPath, CertificationPathResults, CertificationPathSettings, DeferDecodeSigned,
-    ExtensionProcessing, PDVCertificate, PathValidationStatus, PkiEnvironment, StopAt,
-    EXTS_OF_INTEREST,
+    build_and_validate, validate_one_path_local, CertificateFetcher, CertificationPath,
+    CertificationPathResults, CertificationPathSettings, DeferDecodeSigned, ExtensionProcessing,
+    PDVCertificate, PathValidationStatus, PkiEnvironment, StopAt, EXTS_OF_INTEREST,
 };
 use const_oid::db::{
     fips203::{ID_ALG_ML_KEM_1024, ID_ALG_ML_KEM_512, ID_ALG_ML_KEM_768},
@@ -161,7 +160,7 @@ impl CmsEnvironment {
     /// Vets `cert` for `key_use` with `settings`, as [`vet_certificate`](Self::vet_certificate)
     /// does, but with certval's `build_and_validate`, which changes the `PkiEnvironment`: issuers
     /// its certificate source lacks are retrieved with `fetcher` and stay in that source, and under
-    /// certval's `std` feature revocation is checked over the network as the settings ask. The
+    /// certval's `remote` feature revocation is checked over the network as the settings ask. The
     /// `PkiEnvironment` needs a certificate source, as `build_and_validate` does.
     ///
     /// Because the `PkiEnvironment` is changed, this environment must hold the only reference to
@@ -242,9 +241,7 @@ impl CmsEnvironment {
         );
         for (path, used) in prepared {
             let from_message = used.into_iter().map(|i| candidates[i].clone()).collect();
-            let mut results = CertificationPathResults::new();
-            let outcome = validate_path_rfc5280(pe, settings, &path, &mut results)
-                .and_then(|()| check_revocation_local(pe, settings, &path, &mut results));
+            let (_, results, outcome) = validate_one_path_local(pe, settings, &path);
             match outcome {
                 Ok(()) => return Ok((Vetting::Validated(Box::new(results)), from_message)),
                 Err(e) => failure = e,
@@ -324,7 +321,10 @@ pub(crate) fn is_ca(cert: &Certificate) -> bool {
 }
 
 /// Validates each of `paths`, with revocation as the settings ask, and returns the results for the
-/// first that is valid, leaving the last failure in `failure` otherwise.
+/// first that is valid, leaving the last failure in `failure` otherwise. Each path is validated as
+/// the asynchronous vetting does, through certval's `validate_one_path_local`: with the
+/// `PkiEnvironment`'s registered validators, and with the trust anchor's constraints applied when
+/// the settings enforce them. Revocation is checked with local data only.
 fn validate_first(
     pe: &PkiEnvironment,
     settings: &CertificationPathSettings,
@@ -332,9 +332,7 @@ fn validate_first(
     failure: &mut certval::Error,
 ) -> Option<CertificationPathResults> {
     for path in paths {
-        let mut results = CertificationPathResults::new();
-        let outcome = validate_path_rfc5280(pe, settings, path, &mut results)
-            .and_then(|()| check_revocation_local(pe, settings, path, &mut results));
+        let (_, results, outcome) = validate_one_path_local(pe, settings, path);
         match outcome {
             Ok(()) => return Some(results),
             Err(e) => *failure = e,

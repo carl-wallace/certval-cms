@@ -15,16 +15,17 @@ use std::sync::{Arc, Mutex};
 use certval::{PathValidationStatus, PkiEnvironment};
 use certval_cms::{
     certificates_only, rsa_pss, signer_identifier, CertificateOrigin, CmsEnvironment,
-    CredentialOrigin, DigestAlgorithm, Error, IncludeCertificates, SignedDataBuilder, Signer,
-    SignerCertificateSource, SignerPolicy, SigningCredentialLookup, SoftwareSigningKey, Vetting,
+    CredentialOrigin, DigestAlgorithm, Error, IncludeCertificates, KeyUse, SignedDataBuilder,
+    Signer, SignerCertificateSource, SignerPolicy, SigningCredentialLookup, SoftwareSigningKey,
+    Vetting,
 };
 use cms::{content_info::ContentInfo, signed_data::SignedData, signed_data::SignerIdentifier};
 use common::{
-    anchored_pki_environment, ca_extensions, ca_issuers, day, email_address, environment, issue_by,
-    key_usage, pki_environment, rng, settings, Ca,
+    anchored_pki_environment, ca_extensions, ca_issuers, day, email_address, environment,
+    extension, issue_by, key_usage, pki_environment, rng, settings, Ca,
 };
 use const_oid::db::rfc5911::{ID_CONTENT_TYPE, ID_DATA, ID_ENVELOPED_DATA};
-use const_oid::db::rfc5912::ID_SHA_256;
+use const_oid::db::rfc5912::{ID_CE_BASIC_CONSTRAINTS, ID_SHA_256};
 use const_oid::ObjectIdentifier;
 use der::{
     asn1::{OctetString, SetOfVec},
@@ -34,7 +35,10 @@ use elliptic_curve::Generate as _;
 use p256::pkcs8::{EncodePrivateKey, EncodePublicKey};
 use x509_cert::spki::AlgorithmIdentifierOwned;
 use x509_cert::{
-    ext::{pkix::KeyUsages, Extension},
+    ext::{
+        pkix::{BasicConstraints, KeyUsages},
+        Extension,
+    },
     name::Name,
     Certificate,
 };
@@ -1755,6 +1759,80 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
             return output;
         }
     }
+}
+
+/// The trust anchor's constraints are applied by both vetting functions when the settings enforce
+/// them: an anchor allowing no intermediate CA refuses a signer under one, which RFC 5280 alone,
+/// not processing the anchor's basic constraints, accepts.
+#[test]
+fn sync_and_async_vetting_apply_trust_anchor_constraints() {
+    let root = Ca::with_extensions(
+        "CN=constrained root CA",
+        vec![
+            extension(
+                ID_CE_BASIC_CONSTRAINTS,
+                true,
+                &BasicConstraints {
+                    ca: true,
+                    path_len_constraint: Some(0),
+                },
+            ),
+            key_usage(KeyUsages::KeyCertSign | KeyUsages::CRLSign),
+        ],
+    );
+    let intermediate = root.intermediate("CN=intermediate CA");
+    let signer = rsa_signatory(&intermediate, 50);
+    let mut enforced = settings();
+    enforced.set_enforce_trust_anchor_constraints(true);
+
+    for (cps, valid) in [(settings(), true), (enforced, false)] {
+        let mut env = CmsEnvironment::new();
+        env.set_pki_environment(pki_environment(&root, &[&intermediate.cert]));
+        let sync = env.vet_certificate(&signer.cert, KeyUse::Signing, &cps);
+        let async_ = block_on(env.vet_certificate_async(
+            &signer.cert,
+            KeyUse::Signing,
+            &cps,
+            &mut certval::NoFetcher,
+        ));
+        assert_eq!(sync.is_ok(), valid, "sync, enforced: {}", !valid);
+        assert_eq!(async_.is_ok(), valid, "async, enforced: {}", !valid);
+    }
+}
+
+/// Both vetting functions refuse a certificate whose key usage does not permit the use, before
+/// building.
+#[test]
+fn sync_and_async_vetting_check_key_usage() {
+    let root = Ca::new("CN=root CA");
+    let key = p256::SecretKey::generate_from_rng(&mut rng());
+    let cert = root.issue(
+        key.public_key().to_public_key_der().unwrap().as_bytes(),
+        51,
+        vec![key_usage(KeyUsages::KeyAgreement)],
+        day(),
+    );
+    let mut env = CmsEnvironment::new();
+    env.set_pki_environment(pki_environment(&root, &[]));
+    let refused = |result: Result<Vetting, Error>| {
+        matches!(
+            result,
+            Err(Error::Certval(certval::Error::PathValidation(
+                PathValidationStatus::InvalidKeyUsage
+            )))
+        )
+    };
+    assert!(refused(env.vet_certificate(
+        &cert,
+        KeyUse::Signing,
+        &settings()
+    )));
+    assert!(refused(block_on(env.vet_certificate_async(
+        &cert,
+        KeyUse::Signing,
+        &settings(),
+        &mut certval::NoFetcher,
+    ))));
 }
 
 /// Answers every fetch with one certificate, recording the URIs it was asked for.
