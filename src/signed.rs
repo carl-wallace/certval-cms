@@ -452,42 +452,6 @@ impl EncodePublicKey for SignerPublicKey {
     }
 }
 
-/// A source holding one signing credential, which it returns for a lookup that identifies its
-/// certificate.
-pub struct SingleSigningCredential(SharedSigningCredential);
-
-impl core::fmt::Debug for SingleSigningCredential {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("SingleSigningCredential")
-            .field(
-                "subject",
-                &format_args!("{}", self.0.certificate().tbs_certificate().subject()),
-            )
-            .finish()
-    }
-}
-
-impl SingleSigningCredential {
-    /// A source for `credential` alone.
-    pub fn new(credential: SharedSigningCredential) -> Self {
-        Self(credential)
-    }
-}
-
-impl SigningCredentialSource for SingleSigningCredential {
-    fn find_signing_credentials(
-        &self,
-        _env: &CmsEnvironment,
-        lookup: SigningCredentialLookup<'_>,
-    ) -> Result<Vec<SharedSigningCredential>> {
-        if lookup.matches(self.0.certificate()) {
-            Ok(vec![self.0.clone()])
-        } else {
-            Ok(vec![])
-        }
-    }
-}
-
 /// The signer identifier for a certificate: its subject key identifier extension if it has one,
 /// otherwise its issuer and serial number.
 pub fn signer_identifier(cert: &Certificate) -> Result<SignerIdentifier> {
@@ -663,10 +627,10 @@ pub struct SignerReport {
     pub credential: CredentialOrigin,
 }
 
-/// A built SignedData, with what each signer signed with.
+/// A built SignedData, with a report of what each signer signed with.
 #[derive(Debug)]
 #[non_exhaustive]
-pub struct BuiltSignedData {
+pub struct SignedDataWithReport {
     /// The SignedData, in a ContentInfo.
     pub content_info: ContentInfo,
     /// One report per signer, in the order the signers were added.
@@ -763,7 +727,7 @@ impl<'c> SignedDataBuilder<'c> {
     }
 
     /// Signs and builds the SignedData, in a ContentInfo.
-    pub fn build(&mut self, env: &CmsEnvironment) -> Result<BuiltSignedData> {
+    pub fn build(&mut self, env: &CmsEnvironment) -> Result<SignedDataWithReport> {
         if self.signers.is_empty() {
             return Err(Error::InvalidInput(String::from("no signers")));
         }
@@ -935,7 +899,7 @@ impl<'c> SignedDataBuilder<'c> {
             crls: None,
             signer_infos: SignerInfos::try_from(signer_infos)?,
         };
-        Ok(BuiltSignedData {
+        Ok(SignedDataWithReport {
             content_info: ContentInfo {
                 content_type: ID_SIGNED_DATA,
                 content: Any::from_der(&signed_data.to_der()?)?,

@@ -166,20 +166,27 @@ impl<T: DecryptContent + ?Sized> DecryptContent for Arc<T> {
 
 // ---- Recipient key management
 
+/// The output of key transport for one recipient.
+#[derive(Debug)]
+pub struct KeyTransportOutput {
+    /// The content-encryption key, encrypted to the recipient's public key.
+    pub encrypted_key: Vec<u8>,
+}
+
 /// Key transport performed by a cryptographic implementation, registered with
 /// [`CmsEnvironment::add_encrypt_key_transport_callback`].
 ///
 /// An implementation returns [`Error::Unrecognized`] for an algorithm or key it does not handle.
 /// A blanket implementation covers every function with a matching signature.
 pub trait EncryptKeyTransport {
-    /// Encrypts `cek` to the RSA key in `spki` with `alg`, returning the encryptedKey.
+    /// Encrypts `cek` to the RSA key in `spki` with `alg`.
     fn encrypt_key_transport(
         &self,
         env: &CmsEnvironment,
         alg: KeyTransportAlgorithm,
         spki: &SubjectPublicKeyInfoOwned,
         cek: &[u8],
-    ) -> Result<Vec<u8>>;
+    ) -> Result<KeyTransportOutput>;
 }
 
 impl<F> EncryptKeyTransport for F
@@ -189,7 +196,7 @@ where
         KeyTransportAlgorithm,
         &SubjectPublicKeyInfoOwned,
         &[u8],
-    ) -> Result<Vec<u8>>,
+    ) -> Result<KeyTransportOutput>,
 {
     fn encrypt_key_transport(
         &self,
@@ -197,7 +204,7 @@ where
         alg: KeyTransportAlgorithm,
         spki: &SubjectPublicKeyInfoOwned,
         cek: &[u8],
-    ) -> Result<Vec<u8>> {
+    ) -> Result<KeyTransportOutput> {
         self(env, alg, spki, cek)
     }
 }

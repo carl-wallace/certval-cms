@@ -16,8 +16,7 @@ use certval::PathValidationStatus;
 use certval_cms::{
     certificates_only, rsa_pss, signer_identifier, CertificateOrigin, CmsEnvironment,
     CredentialOrigin, DigestAlgorithm, Error, IncludeCertificates, SignedDataBuilder, Signer,
-    SignerCertificateSource, SignerPolicy, SigningCredentialLookup, SingleSigningCredential,
-    SoftwareSigningKey, Vetting,
+    SignerCertificateSource, SignerPolicy, SigningCredentialLookup, SoftwareSigningKey, Vetting,
 };
 use cms::{content_info::ContentInfo, signed_data::SignedData, signed_data::SignerIdentifier};
 use common::{
@@ -1123,94 +1122,6 @@ fn a_signature_signer_signs_with_its_own_algorithm() {
     );
 }
 
-// ---- nested content
-
-#[test]
-fn signed_and_enveloped_layers_are_unwrapped_in_either_order() {
-    use certval_cms::{
-        ContentEncryptionAlgorithm, EnvelopedDataBuilder, KeyTransRecipient, KeyTransportAlgorithm,
-        Layer, SoftwareRecipientKey,
-    };
-    let ca = Ca::new("CN=test CA");
-    let env = environment(&ca, &[]);
-    let signatory = rsa_signatory(&ca, 25);
-    let signing_key = signatory.credential();
-    let key = rsa::PrivateKey::new(&mut rng(), 2048).unwrap();
-    let recipient_cert = ca.issue(
-        key.to_public_key().to_public_key_der().unwrap().as_bytes(),
-        26,
-        vec![key_usage(KeyUsages::KeyEncipherment)],
-        day(),
-    );
-    let recipient_key = SoftwareRecipientKey::from_pkcs8_der(
-        recipient_cert.clone(),
-        key.to_pkcs8_der().unwrap().as_bytes(),
-    )
-    .unwrap();
-    let envelop = |content: &[u8], content_type| {
-        let recipient = KeyTransRecipient::from_certificate(
-            &env,
-            &recipient_cert,
-            Some(&settings()),
-            KeyTransportAlgorithm::RsaOaepSha256,
-        )
-        .unwrap();
-        let mut builder =
-            EnvelopedDataBuilder::new(content, ContentEncryptionAlgorithm::Aes256Cbc).unwrap();
-        builder.content_type(content_type);
-        builder
-            .add_recipient(recipient)
-            .build_content_info(&env, &mut rng())
-            .unwrap()
-    };
-    let sign_as = |content: &[u8], content_type| {
-        SignedDataBuilder::new(content)
-            .content_type(content_type)
-            .add_signer(Signer::explicit(&signing_key))
-            .build(&env)
-            .unwrap()
-            .content_info
-    };
-
-    // Signed, then enveloped: SignedData inside EnvelopedData.
-    let signed = sign_as(MESSAGE, ID_DATA);
-    let outer = envelop(
-        &signed.content.to_der().unwrap(),
-        const_oid::db::rfc5911::ID_SIGNED_DATA,
-    );
-    let unwrapped = env
-        .unwrap_content_info(
-            &outer,
-            Some(&recipient_key),
-            Some(&settings()),
-            SignerPolicy::All,
-        )
-        .unwrap();
-    assert!(matches!(
-        unwrapped.layers.as_slice(),
-        [Layer::Enveloped(_), Layer::Signed(_)]
-    ));
-    assert_eq!(unwrapped.content_type, ID_DATA);
-    assert_eq!(unwrapped.content, MESSAGE);
-
-    // Enveloped, then signed: EnvelopedData inside SignedData.
-    let enveloped = envelop(MESSAGE, ID_DATA);
-    let outer = sign_as(&enveloped.content.to_der().unwrap(), ID_ENVELOPED_DATA);
-    let unwrapped = env
-        .unwrap_content_info(
-            &outer,
-            Some(&recipient_key),
-            Some(&settings()),
-            SignerPolicy::All,
-        )
-        .unwrap();
-    assert!(matches!(
-        unwrapped.layers.as_slice(),
-        [Layer::Signed(_), Layer::Enveloped(_)]
-    ));
-    assert_eq!(unwrapped.content, MESSAGE);
-}
-
 // ---- ML-DSA
 
 /// RFC 9881: an ML-DSA signer's message digest is SHA-512 unless set.
@@ -1796,4 +1707,28 @@ fn async_verification_refuses_a_shared_pki_environment() {
     ))
     .unwrap();
     assert!(matches!(verified.signers[0].vetting, Vetting::NotPerformed));
+}
+
+/// A signing credential source holding one credential, returned for a lookup that identifies its
+/// certificate.
+struct SingleSigningCredential(certval_cms::SharedSigningCredential);
+
+impl SingleSigningCredential {
+    fn new(credential: certval_cms::SharedSigningCredential) -> Self {
+        Self(credential)
+    }
+}
+
+impl certval_cms::SigningCredentialSource for SingleSigningCredential {
+    fn find_signing_credentials(
+        &self,
+        _env: &certval_cms::CmsEnvironment,
+        lookup: certval_cms::SigningCredentialLookup<'_>,
+    ) -> certval_cms::Result<Vec<certval_cms::SharedSigningCredential>> {
+        Ok(if lookup.matches(self.0.certificate()) {
+            vec![self.0.clone()]
+        } else {
+            vec![]
+        })
+    }
 }

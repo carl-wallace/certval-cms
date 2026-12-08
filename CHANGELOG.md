@@ -2,6 +2,22 @@
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html), except that
 an increase to the minimum supported Rust version is not treated as a breaking change.
 
+## [Unreleased]
+
+### Changed
+- `BuiltSignedData`, what `SignedDataBuilder::build` returns, is renamed `SignedDataWithReport`.
+- `EncryptKeyTransport::encrypt_key_transport`, and `CmsEnvironment::encrypt_key_transport`, return a
+  `KeyTransportOutput` with an `encrypted_key` field rather than the bare encrypted key, as key
+  agreement and KEM return `KeyAgreeOutput` and `KemOutput`.
+
+### Removed
+- `CmsEnvironment::unwrap_content_info`, with `Unwrapped` and `Layer`. Nested content is processed by
+  calling `decrypt_enveloped_data` and `verify_signed_data` in turn, each inner structure placed back
+  in a ContentInfo of the type the enclosing layer gives.
+- `SingleSigningCredential` and `SingleRecipientCredential`, sources holding one credential. A single
+  key is passed to the operation directly (`Signer::explicit`, or the credential argument of
+  `decrypt_enveloped_data`); a source is for finding keys by identifier among many.
+
 ## [0.1.0-rc.2] - 2026-11-15
 
 ### Changed
