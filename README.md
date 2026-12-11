@@ -115,6 +115,11 @@ the message contains, together with the `PkiEnvironment`'s own, and validated by
 message's CA certificates a validated path needed are reported, for a caller to add if it chooses;
 verification does not add them.
 
+A signer's paths can also carry the revocation data the message does: when a signer is vetted, the
+message's CRLs, and the OCSP responses it carries as RFC 5940 describes, are stapled into each path
+where they apply before it is validated, and revocation checking consults them along with what the
+`PkiEnvironment` holds. Other revocation information formats are skipped.
+
 ## Software, and key formats
 
 `populate_software` registers RustCrypto implementations of the per-algorithm interfaces.
@@ -126,6 +131,7 @@ key, or both, which is the form OpenSSL writes.
 | Feature | |
 |---|---|
 | `rsa` | certval's software RSA signature verification |
+| `eddsa` | certval's software Ed25519 signature verification |
 | `pqc` | ML-DSA and SLH-DSA signing in `SoftwareSigningKey`, SHAKE128/256 message digests, and certval's software ML-DSA and SLH-DSA verification |
 
 ## Providers

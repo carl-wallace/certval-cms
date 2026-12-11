@@ -15,6 +15,7 @@ mod environment_traits;
 mod error;
 mod ess;
 mod recipient;
+mod revocation_info;
 mod signed;
 mod software;
 mod verify;

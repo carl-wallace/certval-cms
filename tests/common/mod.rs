@@ -184,6 +184,55 @@ impl Ca {
             &self.key, &self.name, &subject, spki_der, serial, extensions, true, validity,
         )
     }
+
+    /// A DER-encoded CRL from this CA listing `revoked` serial numbers, issued an hour ago and
+    /// current for a day, so that it covers a time of interest taken at any point in a test.
+    pub fn crl(&self, revoked: &[u8]) -> Vec<u8> {
+        use der::asn1::{BitString, UtcTime};
+        use signature::Signer as _;
+        use x509_cert::crl::{CertificateList, RevokedCert, TbsCertList};
+        use x509_cert::time::Time;
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let at = |secs: u64| {
+            Time::UtcTime(UtcTime::from_unix_duration(Duration::from_secs(secs)).unwrap())
+        };
+        let this_update = at(now.as_secs() - 3600);
+        let signature = spki::AlgorithmIdentifierOwned {
+            oid: const_oid::db::rfc5912::ECDSA_WITH_SHA_256,
+            parameters: None,
+        };
+        let revoked_certificates: Option<Vec<RevokedCert>> = (!revoked.is_empty()).then(|| {
+            revoked
+                .iter()
+                .map(|serial| RevokedCert {
+                    serial_number: SerialNumber::<x509_cert::certificate::Rfc5280>::new(&[*serial])
+                        .unwrap(),
+                    revocation_date: this_update,
+                    crl_entry_extensions: None,
+                })
+                .collect()
+        });
+        let tbs_cert_list = TbsCertList {
+            version: x509_cert::Version::V2,
+            signature: signature.clone(),
+            issuer: self.name.clone(),
+            this_update,
+            next_update: Some(at(now.as_secs() + 86400)),
+            revoked_certificates,
+            crl_extensions: None,
+        };
+        let sig: p256::ecdsa::DerSignature = self.key.sign(&tbs_cert_list.to_der().unwrap());
+        CertificateList {
+            tbs_cert_list,
+            signature_algorithm: signature,
+            signature: BitString::from_bytes(sig.as_bytes()).unwrap(),
+        }
+        .to_der()
+        .unwrap()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
