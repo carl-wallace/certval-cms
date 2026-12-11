@@ -196,6 +196,45 @@ fn ecdsa_on_p521() {
     ecdsa_round_trips!(p521);
 }
 
+/// A message `openssl cms -sign` built with an Ed25519 signer and SHA-512 (RFC 8419), whose
+/// certificate an Ed25519 root issued (`tests/examples/ed25519/generate.sh`), verifies and is
+/// vetted with certval's software Ed25519, which this crate's `eddsa` feature turns on.
+#[cfg(feature = "eddsa")]
+#[test]
+fn ed25519_from_openssl_verifies_and_is_vetted() {
+    use certval::{CertFile, CertSource, CertVector, TaSource};
+
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/ed25519");
+    let root = std::fs::read(format!("{dir}/root.der")).unwrap();
+    let ci = ContentInfo::from_der(&std::fs::read(format!("{dir}/signed.der")).unwrap()).unwrap();
+
+    let cps = settings();
+    let mut pe = PkiEnvironment::default();
+    pe.populate_5280_pki_environment();
+    let mut anchors = TaSource::new();
+    anchors.push(CertFile {
+        filename: "root.der".into(),
+        bytes: root,
+    });
+    anchors.initialize().unwrap();
+    pe.add_trust_anchor_source(Box::new(anchors));
+    let mut certs = CertSource::new();
+    certs.initialize(&cps).unwrap();
+    pe.add_certificate_source(Box::new(certs));
+    let mut env = CmsEnvironment::new();
+    env.populate_software();
+    env.set_pki_environment(Arc::new(pe));
+
+    let verified = env
+        .verify_signed_data(&ci, None, Some(&cps), SignerPolicy::AllMustVerify)
+        .unwrap();
+    assert_eq!(verified.content, b"certval-cms Ed25519 signed content");
+    assert_eq!(verified.verified_signers.len(), 1);
+    let signer = &verified.verified_signers[0];
+    assert!(matches!(signer.vetting, Vetting::Validated(_)));
+    assert_eq!(signer.certificate_origin, CertificateOrigin::Message);
+}
+
 #[test]
 fn without_settings_the_signer_is_not_vetted() {
     let ca = Ca::new("CN=test CA");
@@ -742,6 +781,37 @@ fn an_intermediate_only_the_message_carries_is_used_and_reported() {
     assert!(environment(&root, &[])
         .verify_signed_data(&bare, None, Some(&settings()), SignerPolicy::AllMustVerify)
         .is_err());
+}
+
+/// A `PkiEnvironment` with trust anchors and no certificate source, for which certval's builder
+/// reports why it found no path, still vets a signer through the intermediate the message carries.
+#[test]
+fn without_a_certificate_source_the_message_intermediate_is_still_used() {
+    let root = Ca::new("CN=root CA");
+    let intermediate = root.intermediate("CN=intermediate CA");
+    let signatory = rsa_signatory(&intermediate, 15);
+    let credential = signatory.credential();
+    let ci = SignedDataBuilder::new(MESSAGE)
+        .add_signer(Signer::explicit(&credential))
+        .add_certificate(intermediate.cert.clone())
+        .build(&environment(&root, &[]))
+        .unwrap()
+        .content_info;
+
+    let mut env = CmsEnvironment::new();
+    env.populate_software();
+    env.set_pki_environment(Arc::new(anchored_pki_environment(&root)));
+    let verified = env
+        .verify_signed_data(&ci, None, Some(&settings()), SignerPolicy::AllMustVerify)
+        .unwrap();
+    assert!(matches!(
+        verified.verified_signers[0].vetting,
+        Vetting::Validated(_)
+    ));
+    assert_eq!(
+        verified.verified_signers[0].message_ca_certificates,
+        vec![intermediate.cert.clone()]
+    );
 }
 
 /// The message's CA certificates are followed by issuer name. Many bearing the signer's issuer's
@@ -1835,6 +1905,49 @@ fn sync_and_async_vetting_check_key_usage() {
     ))));
 }
 
+/// Both stapled vetting functions consult the CRL the caller staples: with none, revocation is not
+/// determined; with a CRL not listing the certificate, it is validated; with one listing it, it is
+/// revoked.
+#[test]
+fn sync_and_async_stapled_vetting_consult_the_stapled_crl() {
+    let root = Ca::new("CN=root CA");
+    let signer = rsa_signatory(&root, 52);
+    // certval's default settings check revocation, which the shared test settings turn off.
+    let cps = certval::CertificationPathSettings::default();
+    let status = |result: &Result<Vetting, Error>| match result {
+        Ok(Vetting::Validated(_)) => None,
+        Err(Error::Certval(certval::Error::PathValidation(status))) => Some(*status),
+        other => panic!("unexpected {other:?}"),
+    };
+
+    for (crls, expected) in [
+        (
+            vec![],
+            Some(PathValidationStatus::RevocationStatusNotDetermined),
+        ),
+        (vec![root.crl(&[])], None),
+        (
+            vec![root.crl(&[52])],
+            Some(PathValidationStatus::CertificateRevokedEndEntity),
+        ),
+    ] {
+        let mut env = CmsEnvironment::new();
+        env.set_pki_environment(pki_environment(&root, &[]));
+        let mut stapler =
+            certval::StapledRevocationData::new(&crls, &[], cps.get_time_of_interest());
+        let sync = env.vet_certificate_stapled(&signer.cert, KeyUse::Signing, &cps, &mut stapler);
+        let async_ = block_on(env.vet_certificate_stapled_async(
+            &signer.cert,
+            KeyUse::Signing,
+            &cps,
+            &mut stapler,
+            &mut certval::NoFetcher,
+        ));
+        assert_eq!(status(&sync), expected, "sync, {} CRLs", crls.len());
+        assert_eq!(status(&async_), expected, "async, {} CRLs", crls.len());
+    }
+}
+
 /// Answers every fetch with one certificate, recording the URIs it was asked for.
 struct OneCertificateFetcher {
     certificate: Vec<u8>,
@@ -2037,4 +2150,156 @@ impl certval_cms::SigningCredentialSource for SingleSigningCredential {
             vec![]
         })
     }
+}
+
+// ---- revocation data the message carries
+
+/// SignedData as written for these tests: `cms`'s own, except that each RevocationInfoChoice is a
+/// raw TLV, since `cms` cannot encode an OCSP response as RFC 5940 carries one
+/// (RustCrypto/formats#2543).
+#[derive(der::Sequence)]
+struct SignedDataWithRevocation {
+    version: cms::content_info::CmsVersion,
+    digest_algorithms: cms::signed_data::DigestAlgorithmIdentifiers,
+    encap_content_info: cms::signed_data::EncapsulatedContentInfo,
+    #[asn1(context_specific = "0", tag_mode = "IMPLICIT", optional = "true")]
+    certificates: Option<cms::signed_data::CertificateSet>,
+    #[asn1(context_specific = "1", tag_mode = "IMPLICIT", optional = "true")]
+    crls: Option<SetOfVec<Any>>,
+    signer_infos: cms::signed_data::SignerInfos,
+}
+
+/// `ci` with `choices` as its RevocationInfoChoices. The signature does not cover them.
+fn with_revocation(ci: &ContentInfo, choices: &[Any]) -> ContentInfo {
+    let sd = signed_data(ci);
+    let mut crls = SetOfVec::new();
+    for choice in choices {
+        crls.insert(choice.clone()).unwrap();
+    }
+    let sd = SignedDataWithRevocation {
+        version: sd.version,
+        digest_algorithms: sd.digest_algorithms,
+        encap_content_info: sd.encap_content_info,
+        certificates: sd.certificates,
+        crls: Some(crls),
+        signer_infos: sd.signer_infos,
+    };
+    ContentInfo {
+        content_type: const_oid::db::rfc5911::ID_SIGNED_DATA,
+        content: Any::encode_from(&sd).unwrap(),
+    }
+}
+
+/// RevocationInfoChoice `other`: [1] IMPLICIT SEQUENCE { format, value }.
+fn other_revocation_info(format: ObjectIdentifier, value: &[u8]) -> Any {
+    let mut content = format.to_der().unwrap();
+    content.extend_from_slice(value);
+    Any::new(
+        der::Tag::ContextSpecific {
+            constructed: true,
+            number: der::TagNumber(1),
+        },
+        content,
+    )
+    .unwrap()
+}
+
+/// id-ri-ocsp-response, RFC 5940.
+const ID_RI_OCSP_RESPONSE: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.16.2");
+
+/// Settings that check revocation with what the path carries and the environment holds: nothing is
+/// retrieved, so the message's revocation data is the only source.
+fn revocation_settings() -> certval::CertificationPathSettings {
+    let mut cps = settings();
+    cps.set_check_revocation_status(true);
+    cps.set_check_ocsp_from_aia(false);
+    cps.set_check_crldp_http(false);
+    cps.set_retrieve_from_aia_sia_http(false);
+    cps
+}
+
+/// A root CA, a signer it issues directly (so the CA's CRL settles the whole path), and a message
+/// that signer signed.
+fn revocation_message(env: &CmsEnvironment, ca: &Ca) -> ContentInfo {
+    let signatory = ec_signatory!(p256, ca, 60);
+    sign(env, Signer::explicit(&signatory.credential()))
+}
+
+fn revoked(result: &Result<certval_cms::VerifiedSignedData, Error>) -> bool {
+    matches!(
+        result,
+        Err(Error::Certval(certval::Error::PathValidation(
+            PathValidationStatus::CertificateRevokedEndEntity
+        )))
+    )
+}
+
+fn undetermined(result: &Result<certval_cms::VerifiedSignedData, Error>) -> bool {
+    matches!(
+        result,
+        Err(Error::Certval(certval::Error::PathValidation(
+            PathValidationStatus::RevocationStatusNotDetermined
+        )))
+    )
+}
+
+fn validated(result: &Result<certval_cms::VerifiedSignedData, Error>) -> bool {
+    matches!(result, Ok(v) if matches!(v.verified_signers[0].vetting, Vetting::Validated(_)))
+}
+
+/// The message's CRLs are stapled into the signer's path: one listing the signer revokes it, one
+/// that does not settles it as good, and without one nothing does. An RFC 5940 OCSP response that
+/// cannot be read and other revocation information of an unknown format are skipped, not refused:
+/// the message decodes and is judged on the rest.
+#[test]
+fn the_message_crls_settle_the_signers_revocation_status() {
+    let ca = Ca::new("CN=revocation root CA");
+    let env = environment(&ca, &[]);
+    let ci = revocation_message(&env, &ca);
+    let cps = revocation_settings();
+    let verify = |ci: &ContentInfo| {
+        env.verify_signed_data(ci, None, Some(&cps), SignerPolicy::AllMustVerify)
+    };
+    let crl = |revoked: &[u8]| Any::from_der(&ca.crl(revoked)).unwrap();
+    let unreadable_ocsp = other_revocation_info(ID_RI_OCSP_RESPONSE, &[0x30, 0x00]);
+    let unknown_format = other_revocation_info(
+        ObjectIdentifier::new_unwrap("1.3.6.1.4.1.37623.99.2"),
+        &[0x05, 0x00],
+    );
+
+    assert!(undetermined(&verify(&ci)));
+    assert!(revoked(&verify(&with_revocation(&ci, &[crl(&[60])]))));
+    assert!(validated(&verify(&with_revocation(&ci, &[crl(&[61])]))));
+    assert!(validated(&verify(&with_revocation(
+        &ci,
+        &[crl(&[61]), unreadable_ocsp.clone(), unknown_format.clone()]
+    ))));
+    assert!(undetermined(&verify(&with_revocation(
+        &ci,
+        &[unreadable_ocsp, unknown_format]
+    ))));
+}
+
+/// As above, through `verify_signed_data_async`, which builds with certval's
+/// `build_and_validate`.
+#[test]
+fn the_message_crls_settle_the_signers_revocation_status_async() {
+    let ca = Ca::new("CN=revocation root CA");
+    let ci = revocation_message(&environment(&ca, &[]), &ca);
+    let cps = revocation_settings();
+    let verify = |ci: &ContentInfo| {
+        let mut env = async_environment(&ca);
+        block_on(env.verify_signed_data_async(
+            ci,
+            None,
+            Some(&cps),
+            SignerPolicy::AllMustVerify,
+            &mut certval::NoFetcher,
+        ))
+    };
+    let crl = |revoked: &[u8]| Any::from_der(&ca.crl(revoked)).unwrap();
+
+    assert!(undetermined(&verify(&ci)));
+    assert!(revoked(&verify(&with_revocation(&ci, &[crl(&[60])]))));
+    assert!(validated(&verify(&with_revocation(&ci, &[crl(&[61])]))));
 }

@@ -10,9 +10,10 @@ use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::fmt;
 
 use certval::{
-    build_and_validate, validate_one_path_local, CertificateFetcher, CertificationPath,
-    CertificationPathResults, CertificationPathSettings, DeferDecodeSigned, ExtensionProcessing,
-    PDVCertificate, PathValidationStatus, PkiEnvironment, StopAt, EXTS_OF_INTEREST,
+    build_and_validate, build_and_validate_local, validate_one_path_local, BuildOutcome,
+    CertificateFetcher, CertificationPath, CertificationPathResults, CertificationPathSettings,
+    DeferDecodeSigned, ExtensionProcessing, NoStapler, PDVCertificate, PathValidationStatus,
+    PkiEnvironment, Stapler, StopAt, EXTS_OF_INTEREST,
 };
 use const_oid::db::{
     fips203::{ID_ALG_ML_KEM_1024, ID_ALG_ML_KEM_512, ID_ALG_ML_KEM_768},
@@ -141,11 +142,11 @@ impl CmsEnvironment {
     /// Vetting first requires that the certificate's key usage permit `key_use`, so a certificate
     /// that does not is refused without building. It then builds the certification paths from
     /// `cert` to a trust anchor through the [`PkiEnvironment`]'s sources and validates them
-    /// (RFC 5280) until one is valid, checking revocation as `settings` ask. Revocation is checked with what the `PkiEnvironment` already holds, its cached
-    /// statuses and registered CRL sources; nothing is fetched. certval's settings check revocation
-    /// by default, so a caller without revocation information turns that off or registers it.
-    /// Likewise the time of interest is the settings', which under certval without `std` is
-    /// disabled unless set.
+    /// (RFC 5280) until one is valid, checking revocation as `settings` ask. Revocation is checked
+    /// with what the `PkiEnvironment` already holds, its cached statuses and registered CRL
+    /// sources; nothing is fetched. certval's settings check revocation by default, so a caller
+    /// without revocation information turns that off or registers it. Likewise the time of interest
+    /// is the settings', which under certval without `std` is disabled unless set.
     ///
     /// Returns [`Error::NoPkiEnvironment`] when no `PkiEnvironment` is set.
     pub fn vet_certificate(
@@ -154,7 +155,26 @@ impl CmsEnvironment {
         key_use: KeyUse,
         settings: &CertificationPathSettings,
     ) -> Result<Vetting> {
-        Ok(self.vet_with_candidates(cert, key_use, settings, &[])?.0)
+        Ok(self
+            .vet_with_candidates(cert, key_use, settings, &[], &mut NoStapler)?
+            .0)
+    }
+
+    /// Vets as [`vet_certificate`](Self::vet_certificate) does, with `stapler` putting revocation
+    /// data the caller holds into each path before it is validated, such as CRLs and OCSP responses
+    /// that arrived with the certificate. certval's `StapledRevocationData` staples CRLs and OCSP
+    /// responses where they apply; revocation checking consults them along with what the
+    /// `PkiEnvironment` holds.
+    pub fn vet_certificate_stapled<S: Stapler>(
+        &self,
+        cert: &Certificate,
+        key_use: KeyUse,
+        settings: &CertificationPathSettings,
+        stapler: &mut S,
+    ) -> Result<Vetting> {
+        Ok(self
+            .vet_with_candidates(cert, key_use, settings, &[], stapler)?
+            .0)
     }
 
     /// Vets `cert` for `key_use` with `settings`, as [`vet_certificate`](Self::vet_certificate)
@@ -172,39 +192,47 @@ impl CmsEnvironment {
         settings: &CertificationPathSettings,
         fetcher: &mut F,
     ) -> Result<Vetting> {
+        self.vet_certificate_stapled_async(cert, key_use, settings, &mut NoStapler, fetcher)
+            .await
+    }
+
+    /// Vets as [`vet_certificate_async`](Self::vet_certificate_async) does, with `stapler` putting
+    /// revocation data the caller holds into each path before it is validated, as
+    /// [`vet_certificate_stapled`](Self::vet_certificate_stapled) does.
+    pub async fn vet_certificate_stapled_async<S: Stapler, F: CertificateFetcher>(
+        &mut self,
+        cert: &Certificate,
+        key_use: KeyUse,
+        settings: &CertificationPathSettings,
+        stapler: &mut S,
+        fetcher: &mut F,
+    ) -> Result<Vetting> {
         let pe = self.pki_environment_mut()?;
         require_key_usage(cert, key_use)?;
         let target = pdv_certificate(cert)?;
-        let outcome = build_and_validate(pe, settings, &target, StopAt::FirstValid, fetcher).await;
-        if let Some(e) = outcome.target_rejected {
-            return Err(Error::Certval(e));
+        let outcome =
+            build_and_validate(pe, settings, &target, StopAt::FirstValid, stapler, fetcher).await;
+        match verdict(&outcome) {
+            PathVerdict::Valid(results) => Ok(Vetting::Validated(Box::new(results))),
+            PathVerdict::TargetRejected(e) | PathVerdict::NoValidPathFound(e) => {
+                Err(Error::Certval(e))
+            }
         }
-        if let Some(valid) = outcome.valid_path() {
-            return Ok(Vetting::Validated(Box::new(valid.results.clone())));
-        }
-        // The last path's failure, or that none was found.
-        Err(Error::Certval(
-            outcome
-                .tried
-                .last()
-                .and_then(|tried| tried.outcome.err())
-                .unwrap_or(certval::Error::PathValidation(
-                    PathValidationStatus::NoPathsFound,
-                )),
-        ))
     }
 
     /// Vets as [`vet_certificate`](Self::vet_certificate) does, and if the `PkiEnvironment`'s
     /// sources yield no path, prepares paths by hand through `candidates`, CA certificates a message
     /// carried, together with the `PkiEnvironment`'s own intermediates, and validates those with the
     /// `PkiEnvironment` as it is; nothing is added to it. Returns the candidates on the path that
-    /// validated, which the `PkiEnvironment` lacked.
-    pub(crate) fn vet_with_candidates(
+    /// validated, which the `PkiEnvironment` lacked. `stapler` puts revocation data the caller
+    /// holds, such as a message's CRLs and OCSP responses, into each path before it is validated.
+    pub(crate) fn vet_with_candidates<S: Stapler>(
         &self,
         cert: &Certificate,
         key_use: KeyUse,
         settings: &CertificationPathSettings,
         candidates: &[Certificate],
+        stapler: &mut S,
     ) -> Result<(Vetting, Vec<Certificate>)> {
         let Some(pe) = &self.pki_environment else {
             return Err(Error::NoPkiEnvironment);
@@ -212,12 +240,14 @@ impl CmsEnvironment {
         require_key_usage(cert, key_use)?;
         let target = pdv_certificate(cert)?;
 
-        let mut paths = vec![];
-        pe.get_paths_for_target(&target, &mut paths, 0, settings.get_time_of_interest())?;
-        let mut failure = certval::Error::PathValidation(PathValidationStatus::NoPathsFound);
-        if let Some(results) = validate_first(pe, settings, &paths, &mut failure) {
-            return Ok((Vetting::Validated(Box::new(results)), vec![]));
-        }
+        let outcome = build_and_validate_local(pe, settings, &target, StopAt::FirstValid, stapler);
+        let mut failure = match verdict(&outcome) {
+            PathVerdict::Valid(results) => {
+                return Ok((Vetting::Validated(Box::new(results)), vec![]))
+            }
+            PathVerdict::TargetRejected(e) => return Err(Error::Certval(e)),
+            PathVerdict::NoValidPathFound(e) => e,
+        };
 
         // The message's CA certificates are consulted only when the environment has no valid path.
         let candidates: Vec<&Certificate> = candidates.iter().filter(|c| is_ca(c)).collect();
@@ -239,8 +269,9 @@ impl CmsEnvironment {
             &mut prepared,
             &mut budget,
         );
-        for (path, used) in prepared {
+        for (mut path, used) in prepared {
             let from_message = used.into_iter().map(|i| candidates[i].clone()).collect();
+            stapler.staple(&mut path);
             let (_, results, outcome) = validate_one_path_local(pe, settings, &path);
             match outcome {
                 Ok(()) => return Ok((Vetting::Validated(Box::new(results)), from_message)),
@@ -320,25 +351,41 @@ pub(crate) fn is_ca(cert: &Certificate) -> bool {
         .is_some_and(|bc| bc.ca)
 }
 
-/// Validates each of `paths`, with revocation as the settings ask, and returns the results for the
-/// first that is valid, leaving the last failure in `failure` otherwise. Each path is validated as
-/// the asynchronous vetting does, through certval's `validate_one_path_local`: with the
-/// `PkiEnvironment`'s registered validators, and with the trust anchor's constraints applied when
-/// the settings enforce them. Revocation is checked with local data only.
-fn validate_first(
-    pe: &PkiEnvironment,
-    settings: &CertificationPathSettings,
-    paths: &[CertificationPath],
-    failure: &mut certval::Error,
-) -> Option<CertificationPathResults> {
-    for path in paths {
-        let (_, results, outcome) = validate_one_path_local(pe, settings, path);
-        match outcome {
-            Ok(()) => return Some(results),
-            Err(e) => *failure = e,
-        }
+/// What a [`BuildOutcome`] means for vetting.
+enum PathVerdict {
+    /// A path validated; its results.
+    Valid(CertificationPathResults),
+    /// The target itself was refused, as not valid at the time of interest; no path can change
+    /// that.
+    TargetRejected(certval::Error),
+    /// No path validated: the last path's failure, or why none was found (for instance, no
+    /// certificate source registered). Paths through a message's CA certificates may still.
+    NoValidPathFound(certval::Error),
+}
+
+/// Reads `outcome` for vetting, the same way for the synchronous and the asynchronous run, each of
+/// which builds and validates through certval's `BuildAndValidate`: the `PkiEnvironment`'s
+/// registered validators, the trust anchor's constraints when the settings enforce them, and
+/// revocation as the settings ask.
+fn verdict(outcome: &BuildOutcome) -> PathVerdict {
+    if let Some(e) = outcome.target_rejected {
+        return PathVerdict::TargetRejected(e);
     }
-    None
+    if let Some(valid) = outcome.valid_path() {
+        return PathVerdict::Valid(valid.results.clone());
+    }
+    // A path tried always failed here, so its error is reported; with none tried, the builder's
+    // reason for finding none, if it gave one.
+    PathVerdict::NoValidPathFound(
+        outcome
+            .tried
+            .last()
+            .and_then(|tried| tried.outcome.err())
+            .or(outcome.no_paths)
+            .unwrap_or(certval::Error::PathValidation(
+                PathValidationStatus::NoPathsFound,
+            )),
+    )
 }
 
 /// Refuses `cert` with [`PathValidationStatus::InvalidKeyUsage`] unless its key usage permits

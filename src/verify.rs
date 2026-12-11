@@ -10,15 +10,15 @@ use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
 
 use certval::{
     CertFile, CertVector, CertificateFetcher, CertificationPathSettings, PkiEnvironment,
+    StapledRevocationData,
 };
 use cms::{
     cert::CertificateChoices,
     content_info::CmsVersion,
     content_info::ContentInfo,
-    revocation::RevocationInfoChoices,
     signed_data::{
-        CertificateSet, DigestAlgorithmIdentifiers, SignedAttributes, SignedData, SignerIdentifier,
-        SignerInfo, SignerInfos,
+        CertificateSet, DigestAlgorithmIdentifiers, SignedAttributes, SignerIdentifier, SignerInfo,
+        SignerInfos,
     },
 };
 use const_oid::{
@@ -45,6 +45,7 @@ use crate::environment::{hash, CmsEnvironment};
 use crate::environment_traits::SignerCertificateSource;
 use crate::error::{Error, Result};
 use crate::ess::SigningCertificateV2;
+use crate::revocation_info::{MessageRevocationData, RevocationInfoChoices};
 use crate::signed::{signature_algorithm_digest, signer_matches};
 use crate::vetting::{is_ca, KeyUse, Vetting};
 
@@ -126,6 +127,20 @@ struct PreparedSignedData {
     content_type: ObjectIdentifier,
     content: Vec<u8>,
     message_certs: Vec<Certificate>,
+    /// The CRLs and OCSP responses the message contains to be stapled into the paths that vet each
+    /// signer's certificate.
+    message_revocation: MessageRevocationData,
+}
+
+impl PreparedSignedData {
+    /// The message's CRLs and OCSP responses, for stapling into paths validated under `settings`.
+    fn stapler(&self, settings: &CertificationPathSettings) -> StapledRevocationData {
+        StapledRevocationData::new(
+            &self.message_revocation.crls,
+            &self.message_revocation.ocsp_responses,
+            settings.get_time_of_interest(),
+        )
+    }
 }
 
 /// The content's digest under each digest algorithm a signer has used so far, so that signers
@@ -223,80 +238,70 @@ pub fn certificates_only(content_info: &ContentInfo) -> Result<Vec<Certificate>>
     Ok(certificates(&signed_data))
 }
 
-fn signed_data(content_info: &ContentInfo) -> Result<SignedData> {
+fn signed_data(content_info: &ContentInfo) -> Result<SignedDataContent> {
     if content_info.content_type != ID_SIGNED_DATA {
         return Err(Error::InvalidInput(format!(
             "{} is not SignedData",
             content_info.content_type
         )));
     }
-    Ok(SignedData::from_ber(&content_info.content.to_der()?)?)
+    Ok(SignedDataContent::from_ber(
+        &content_info.content.to_der()?,
+    )?)
 }
 
-/// SignedData as `cms` defines it, except that eContent is decoded as the OCTET STRING it is.
-/// Under BER, eContent may be a constructed OCTET STRING; `cms` holds eContent as an `Any`, which
-/// drops the constructed bit and keeps the segments' encodings as the content octets, where
-/// decoding it as an `OctetString` joins the segments.
+/// SignedData as `cms` defines it, except that eContent is decoded as the OCTET STRING it is, and
+/// that `crls` is decoded with this crate's temporary RevocationInfoChoices (see
+/// [`crate::revocation_info`]). Under BER, eContent may be a constructed OCTET STRING; `cms` holds
+/// eContent as an `Any`, which drops the constructed bit and keeps the segments' encodings as the
+/// content octets, where decoding it as an `OctetString` joins the segments.
 #[derive(Sequence)]
 struct SignedDataContent {
     _version: CmsVersion,
     _digest_algorithms: DigestAlgorithmIdentifiers,
     encap_content_info: EncapsulatedContent,
     #[asn1(context_specific = "0", tag_mode = "IMPLICIT", optional = "true")]
-    _certificates: Option<CertificateSet>,
+    certificates: Option<CertificateSet>,
     #[asn1(context_specific = "1", tag_mode = "IMPLICIT", optional = "true")]
-    _crls: Option<RevocationInfoChoices>,
-    _signer_infos: SignerInfos,
+    crls: Option<RevocationInfoChoices>,
+    signer_infos: SignerInfos,
 }
 
 /// EncapsulatedContentInfo, with eContent as an `OctetString`; see [`SignedDataContent`].
 #[derive(Sequence)]
 struct EncapsulatedContent {
-    _econtent_type: ObjectIdentifier,
+    econtent_type: ObjectIdentifier,
     #[asn1(context_specific = "0", tag_mode = "EXPLICIT", optional = "true")]
     econtent: Option<OctetString>,
 }
 
-/// The eContent octets of the SignedData in `content_info`, or `None` when the content is detached.
-fn econtent(content_info: &ContentInfo) -> Result<Option<Vec<u8>>> {
-    let content = SignedDataContent::from_ber(&content_info.content.to_der()?)?;
-    Ok(content
-        .encap_content_info
-        .econtent
-        .map(|econtent| econtent.as_bytes().to_vec()))
-}
-
 /// Adds the CA certificates among `message_certs` that `pe`'s certificate source does not hold to
-/// that source, setting a source if `pe` has none. Partial paths are found again when anything was
-/// added.
+/// that source, setting a source if `pe` has none. When anything was added, the source's partial
+/// paths are extended with the paths the additions make possible; the existing ones are kept.
 fn add_message_ca_certificates(
     pe: &mut PkiEnvironment,
     settings: &CertificationPathSettings,
     message_certs: &[Certificate],
 ) -> Result<()> {
     let mut source = pe.take_certificate_source().unwrap_or_default();
-    let held: Vec<Vec<u8>> = source.get_buffers().into_iter().map(|b| b.bytes).collect();
-    let mut added: Vec<Vec<u8>> = vec![];
+    // `push` skips a certificate whose bytes the source already holds, including one repeated
+    // within the message, so the source's length says what was added.
+    let before = source.len();
     for cert in message_certs.iter().filter(|c| is_ca(c)) {
-        let der = cert.to_der()?;
-        if held.contains(&der) || added.contains(&der) {
-            continue;
-        }
         source.push(CertFile {
-            filename: format!("SignedData certificate {}", added.len() + 1),
-            bytes: der.clone(),
+            filename: format!("SignedData certificate {}", source.len() - before + 1),
+            bytes: cert.to_der()?,
         });
-        added.push(der);
     }
-    if !added.is_empty() {
+    if source.len() > before {
         source.initialize(settings)?;
-        source.find_all_partial_paths(pe, settings);
+        source.expand_partial_paths(pe, settings);
     }
     pe.set_certificate_source(source);
     Ok(())
 }
 
-fn certificates(signed_data: &SignedData) -> Vec<Certificate> {
+fn certificates(signed_data: &SignedDataContent) -> Vec<Certificate> {
     signed_data
         .certificates
         .iter()
@@ -515,7 +520,12 @@ impl CmsEnvironment {
             )));
         }
         let content_type = signed_data.encap_content_info.econtent_type;
-        let content = match (econtent(content_info)?, detached_content) {
+        let econtent = signed_data
+            .encap_content_info
+            .econtent
+            .as_ref()
+            .map(|econtent| econtent.as_bytes().to_vec());
+        let content = match (econtent, detached_content) {
             (Some(econtent), None) => econtent,
             (None, Some(content)) => content.to_vec(),
             (None, None) => {
@@ -530,11 +540,13 @@ impl CmsEnvironment {
             }
         };
         let message_certs = certificates(&signed_data);
+        let message_revocation = MessageRevocationData::from_choices(signed_data.crls.as_ref())?;
         Ok(PreparedSignedData {
             signer_infos: signed_data.signer_infos.0.into_vec(),
             content_type,
             content,
             message_certs,
+            message_revocation,
         })
     }
 
@@ -549,7 +561,9 @@ impl CmsEnvironment {
     /// checked at all, its key usage included. When the `PkiEnvironment` has no path for
     /// it, paths are prepared through the CA certificates the message carries, and those a validated
     /// path needed are reported in [`VerifiedSigner::message_ca_certificates`]; the
-    /// `PkiEnvironment` is not changed.
+    /// `PkiEnvironment` is not changed. The CRLs and RFC 5940 OCSP responses the message carries are
+    /// stapled into each path where they apply before it is validated; other revocation information
+    /// formats are skipped.
     ///
     /// The signing-certificate-v2 attribute's policies field is not applied: the policies a signer's
     /// certificate must satisfy are set in `settings`, and certval enforces them in path validation.
@@ -577,24 +591,27 @@ impl CmsEnvironment {
         let prepared = Self::prepare_signed_data(content_info, detached_content)?;
         let mut digests = ContentDigests::default();
         let mut results = PolicyResults::new(policy);
+        let mut stapler = settings.map(|settings| prepared.stapler(settings));
         for signer_info in &prepared.signer_infos {
             let result = match (
                 self.verify_signer_info(&prepared, signer_info, &mut digests),
                 settings,
+                stapler.as_mut(),
             ) {
-                (Ok(mut signer), Some(settings)) => self
+                (Ok(mut signer), Some(settings), Some(stapler)) => self
                     .vet_with_candidates(
                         &signer.certificate,
                         KeyUse::Signing,
                         settings,
                         &prepared.message_certs,
+                        stapler,
                     )
                     .map(|(vetting, message_ca_certificates)| {
                         signer.vetting = vetting;
                         signer.message_ca_certificates = message_ca_certificates;
                         signer
                     }),
-                (result, _) => result,
+                (result, _, _) => result,
             };
             if results.record(&signer_info.sid, result)? {
                 break;
@@ -625,6 +642,8 @@ impl CmsEnvironment {
         let mut digests = ContentDigests::default();
         let mut results = PolicyResults::new(policy);
 
+        let mut stapler = settings.map(|settings| prepared.stapler(settings));
+
         // add certs from the message to the certificate source used by the builder
         if let Some(settings) = settings {
             add_message_ca_certificates(
@@ -638,15 +657,22 @@ impl CmsEnvironment {
             let result = match (
                 self.verify_signer_info(&prepared, signer_info, &mut digests),
                 settings,
+                stapler.as_mut(),
             ) {
-                (Ok(mut signer), Some(settings)) => self
-                    .vet_certificate_async(&signer.certificate, KeyUse::Signing, settings, fetcher)
+                (Ok(mut signer), Some(settings), Some(stapler)) => self
+                    .vet_certificate_stapled_async(
+                        &signer.certificate,
+                        KeyUse::Signing,
+                        settings,
+                        stapler,
+                        fetcher,
+                    )
                     .await
                     .map(|vetting| {
                         signer.vetting = vetting;
                         signer
                     }),
-                (result, _) => result,
+                (result, _, _) => result,
             };
             if results.record(&signer_info.sid, result)? {
                 break;

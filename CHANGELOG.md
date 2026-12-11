@@ -2,6 +2,29 @@
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html), except that
 an increase to the minimum supported Rust version is not treated as a breaking change.
 
+## [0.1.0-rc.4] - 2026-12-11
+
+### Added
+- `vet_certificate_stapled` and `vet_certificate_stapled_async`: vetting with a certval `Stapler`
+  supplying revocation data the caller holds.
+- An `eddsa` feature turning on certval's software Ed25519 signature verification.
+- `verify_signed_data` and `verify_signed_data_async` staple the CRLs and RFC 5940 OCSP responses
+  a SignedData carries into each signer's paths before validating them. Other revocation
+  information formats are skipped.
+
+### Fixed
+- A SignedData carrying an OCSP response as RFC 5940 describes failed to decode
+  (RustCrypto/formats#2543). Decoded with internal copies of the types until `cms` releases the fix.
+
+### Changed
+- The CA certificates a SignedData message carries are added to the `PkiEnvironment`'s certificate
+  source, and its partial paths are extended with certval's `expand_partial_paths` rather than found
+  again in full. Requires certval 0.2.0-rc.6.
+- Synchronous vetting builds and validates the `PkiEnvironment`'s paths with certval's
+  `build_and_validate_local`, as the asynchronous vetting does with `build_and_validate`. When the
+  builder says why it found no path (for instance, no certificate source registered), both return
+  that error rather than `NoPathsFound`.
+
 ## [0.1.0-rc.3] - 2026-12-08
 
 ### Added
