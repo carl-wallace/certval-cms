@@ -24,8 +24,8 @@ rsa = ["certval/rsa"]
 # certval's software Ed25519 signature verification, for SignedData signed with Ed25519 when no
 # provider in the PkiEnvironment verifies it. Off by default, as `rsa` is.
 eddsa = ["certval/eddsa"]
-# ML-DSA and SLH-DSA (its SHA2 parameter sets): signing with SoftwareSigningKey, and certval's software
-# ML-DSA and SLH-DSA signature verification.
+# ML-DSA and SLH-DSA, all twelve SLH-DSA parameter sets: signing with SoftwareSigningKey, and
+# certval's software ML-DSA and SLH-DSA signature verification.
 pqc = ["dep:ml-dsa", "dep:slh-dsa", "certval/pqc"]
 
 [dependencies]
