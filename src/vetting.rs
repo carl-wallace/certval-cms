@@ -12,8 +12,8 @@ use core::fmt;
 use certval::{
     build_and_validate, build_and_validate_local, validate_one_path_local, BuildOutcome,
     CertificateFetcher, CertificationPath, CertificationPathResults, CertificationPathSettings,
-    DeferDecodeSigned, ExtensionProcessing, NoStapler, PDVCertificate, PathValidationStatus,
-    PkiEnvironment, Stapler, StopAt, EXTS_OF_INTEREST,
+    DeferDecodeSigned, NoStapler, PDVCertificate, PathValidationStatus, PkiEnvironment, Stapler,
+    StopAt, PS_MAX_PATH_LENGTH_CONSTRAINT,
 };
 use const_oid::db::{
     fips203::{ID_ALG_ML_KEM_1024, ID_ALG_ML_KEM_512, ID_ALG_ML_KEM_768},
@@ -328,18 +328,13 @@ impl CmsEnvironment {
     }
 }
 
-/// The longest chain of intermediates path preparation follows.
-const MAX_PREPARED_INTERMEDIATES: usize = 8;
-
 /// The most issuer candidates one path preparation examines, over all of its branches. A message's
 /// CA certificates are its sender's chain and perhaps a few cross-certificates; the bound keeps a
 /// message stuffed with CA certificates bearing one issuer's name from occupying the verifier.
 const MAX_PREPARED_CANDIDATES: usize = 64;
 
 fn pdv_certificate(cert: &Certificate) -> Result<PDVCertificate> {
-    let mut pdv = PDVCertificate::try_from(cert.to_der()?.as_slice())?;
-    pdv.parse_extensions(EXTS_OF_INTEREST);
-    Ok(pdv)
+    Ok(PDVCertificate::try_from(cert.to_der()?.as_slice())?)
 }
 
 /// Whether `cert` is a CA certificate: basic constraints with cA set.
@@ -429,7 +424,8 @@ fn prepare_paths(
         ));
         return;
     }
-    if chain.len() == MAX_PREPARED_INTERMEDIATES {
+    // No further than certval would accept a path: a longer one is rejected when validated.
+    if chain.len() >= usize::from(PS_MAX_PATH_LENGTH_CONSTRAINT) {
         return;
     }
     let issuer = current.decoded().tbs_certificate().issuer();
