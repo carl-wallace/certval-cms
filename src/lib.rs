@@ -58,6 +58,8 @@ pub use software::{
     SeedAndExpandedKey, SeedOrExpandedKey, SoftwareKey, SoftwareRecipientKey, SoftwareSigningKey,
 };
 pub use verify::{
-    certificates_only, CertificateOrigin, SignerPolicy, VerifiedSignedData, VerifiedSigner,
+    certificates_only, max_message_certificates, set_max_message_certificates, CertificateOrigin,
+    SignerPolicy, VerifiedSignedData, VerifiedSigner, PS_MAX_MESSAGE_CERTIFICATES,
+    PS_MAX_MESSAGE_CERTIFICATES_DEFAULT,
 };
 pub use vetting::{KeyUse, Vetting};

@@ -2,6 +2,21 @@
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html), except that
 an increase to the minimum supported Rust version is not treated as a breaking change.
 
+## [0.1.0-rc.5] - 2027-01-02
+
+### Fixed
+- A signer whose issuer matches the name of a trust anchor but requires a different key is validated
+  using the rollover certificate from the message. Previously, the trust anchor was used by name
+  and the path failed.
+
+### Changed
+- Paths through a message's CA certificates are built by certval's `prepare_paths`. Requires certval
+  0.2.0-rc.7.
+- `verify_signed_data` and `verify_signed_data_async` refuse a message carrying more than 64
+  certificates. `set_max_message_certificates` stores another limit in the settings.
+- `verify_signed_data_async` adds to the `PkiEnvironment` only the message's CA certificates that are
+  on a path from a trust anchor to a signer whose signature verified. It added all of them first.
+
 ## [0.1.0-rc.4] - 2026-12-11
 
 ### Added

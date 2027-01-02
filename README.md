@@ -112,8 +112,12 @@ unless set.
 
 When the `PkiEnvironment` has no path for a signer, paths are prepared through the CA certificates
 the message contains, together with the `PkiEnvironment`'s own, and validated by it unchanged. The
-message's CA certificates a validated path needed are reported, for a caller to add if it chooses;
-verification does not add them.
+message's CA certificates a validated path needed are reported, for a caller to add if it chooses.
+`verify_signed_data_async`, which changes the `PkiEnvironment`, adds those on a path from a trust
+anchor to the signer instead of reporting them.
+
+A message's sender chooses the certificates it carries, so one with more than 64 is refused before
+any is used. `set_max_message_certificates` can be used to store an alternative limit in the settings.
 
 A signer's paths can also carry the revocation data the message does: when a signer is vetted, the
 message's CRLs, and the OCSP responses it carries as RFC 5940 describes, are stapled into each path

@@ -12,12 +12,13 @@ mod common;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use certval::{PathValidationStatus, PkiEnvironment};
+use certval::{CertFile, CertSource, CertVector, PathValidationStatus, PkiEnvironment};
 use certval_cms::{
-    certificates_only, rsa_pss, signer_identifier, CertificateOrigin, CmsEnvironment,
-    CredentialOrigin, DigestAlgorithm, Error, IncludeCertificates, KeyUse, SignedDataBuilder,
-    Signer, SignerCertificateSource, SignerPolicy, SigningCredentialLookup, SoftwareSigningKey,
-    Vetting,
+    certificates_only, max_message_certificates, rsa_pss, set_max_message_certificates,
+    signer_identifier, CertificateOrigin, CmsEnvironment, CredentialOrigin, DigestAlgorithm, Error,
+    IncludeCertificates, KeyUse, SignedDataBuilder, Signer, SignerCertificateSource, SignerPolicy,
+    SigningCredentialLookup, SoftwareSigningKey, VerifiedSignedData, Vetting,
+    PS_MAX_MESSAGE_CERTIFICATES_DEFAULT,
 };
 use cms::{content_info::ContentInfo, signed_data::SignedData, signed_data::SignerIdentifier};
 use common::{
@@ -25,18 +26,18 @@ use common::{
     extension, issue_by, key_usage, pki_environment, rng, settings, Ca,
 };
 use const_oid::db::rfc5911::{ID_CONTENT_TYPE, ID_DATA, ID_ENVELOPED_DATA};
-use const_oid::db::rfc5912::{ID_CE_BASIC_CONSTRAINTS, ID_SHA_256};
+use const_oid::db::rfc5912::{ID_CE_AUTHORITY_KEY_IDENTIFIER, ID_CE_BASIC_CONSTRAINTS, ID_SHA_256};
 use const_oid::ObjectIdentifier;
 use der::{
-    asn1::{OctetString, SetOfVec},
+    asn1::{BitString, OctetString, SetOfVec},
     Any, Decode, Encode,
 };
 use elliptic_curve::Generate as _;
 use p256::pkcs8::{EncodePrivateKey, EncodePublicKey};
-use x509_cert::spki::AlgorithmIdentifierOwned;
+use x509_cert::spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
 use x509_cert::{
     ext::{
-        pkix::{BasicConstraints, KeyUsages},
+        pkix::{AuthorityKeyIdentifier, BasicConstraints, KeyUsages, SubjectKeyIdentifier},
         Extension,
     },
     name::Name,
@@ -814,6 +815,121 @@ fn without_a_certificate_source_the_message_intermediate_is_still_used() {
     );
 }
 
+/// One of the two CAs above the signer is only in the message and the other only in the
+/// `PkiEnvironment`, whether in the certificate source set on it or in one added beside that.
+#[test]
+fn a_path_may_need_the_message_and_the_environment_both() {
+    let root = Ca::new("CN=root CA");
+    let upper = root.intermediate("CN=upper CA");
+    let lower = upper.intermediate("CN=lower CA");
+    let signatory = rsa_signatory(&lower, 36);
+
+    for (in_message, in_environment) in [(&lower, &upper), (&upper, &lower)] {
+        let ci = SignedDataBuilder::new(MESSAGE)
+            .add_signer(Signer::explicit(&signatory.credential()))
+            .add_certificate(in_message.cert.clone())
+            .build(&environment(&root, &[]))
+            .unwrap()
+            .content_info;
+
+        let mut pe = anchored_pki_environment(&root);
+        let mut source = CertSource::new();
+        source.push(CertFile {
+            filename: "held".into(),
+            bytes: in_environment.cert.to_der().unwrap(),
+        });
+        source.initialize(&settings()).unwrap();
+        source.find_all_partial_paths(&pe, &settings());
+        pe.set_certificate_source(source);
+        let mut source_set = CmsEnvironment::new();
+        source_set.set_pki_environment(Arc::new(pe));
+        let source_added = environment(&root, &[&in_environment.cert]);
+
+        for env in [source_set, source_added] {
+            let verified = env
+                .verify_signed_data(&ci, None, Some(&settings()), SignerPolicy::AllMustVerify)
+                .unwrap();
+            assert!(matches!(
+                verified.verified_signers[0].vetting,
+                Vetting::Validated(_)
+            ));
+            assert_eq!(
+                verified.verified_signers[0].message_ca_certificates,
+                vec![in_message.cert.clone()]
+            );
+        }
+    }
+}
+
+/// A trusted root gives itself a new key under its old name, certified by the old one. The anchor
+/// bears the name of the signer's issuer but holds the old key, as the signer's authority key
+/// identifier shows, so the path runs through the rollover certificate the message carries.
+#[test]
+fn a_root_given_a_new_key_under_its_name_is_reached_through_the_message_rollover_certificate() {
+    let root = Ca::new("CN=root CA");
+    let new_root = root.intermediate("CN=root CA");
+    let new_key = new_root
+        .cert
+        .tbs_certificate()
+        .get_extension::<SubjectKeyIdentifier>()
+        .unwrap()
+        .unwrap()
+        .1;
+    let authority = AuthorityKeyIdentifier {
+        key_identifier: Some(new_key.0),
+        ..Default::default()
+    };
+    let signatory = rsa_signatory_with(
+        &new_root,
+        31,
+        vec![
+            key_usage(KeyUsages::DigitalSignature),
+            extension(ID_CE_AUTHORITY_KEY_IDENTIFIER, false, &authority),
+        ],
+    );
+    let credential = signatory.credential();
+    let env = environment(&root, &[]);
+    let mut builder = SignedDataBuilder::new(MESSAGE);
+    builder.add_signer(Signer::explicit(&credential));
+    let without = builder.build(&env).unwrap().content_info;
+    builder.add_certificate(new_root.cert.clone());
+    let with = builder.build(&env).unwrap().content_info;
+
+    let verified = env
+        .verify_signed_data(&with, None, Some(&settings()), SignerPolicy::AllMustVerify)
+        .unwrap();
+    assert!(matches!(
+        verified.verified_signers[0].vetting,
+        Vetting::Validated(_)
+    ));
+    assert_eq!(
+        verified.verified_signers[0].message_ca_certificates,
+        vec![new_root.cert.clone()]
+    );
+
+    // Asynchronous verification adds the certificate to the environment and builds through it.
+    let verified = verify_async(
+        &mut async_environment(&root),
+        &with,
+        &mut certval::NoFetcher,
+    )
+    .unwrap();
+    assert!(matches!(
+        verified.verified_signers[0].vetting,
+        Vetting::Validated(_)
+    ));
+
+    // Without the rollover certificate nothing joins the new key to the trusted one.
+    assert!(env
+        .verify_signed_data(
+            &without,
+            None,
+            Some(&settings()),
+            SignerPolicy::AllMustVerify
+        )
+        .is_err());
+}
+
 /// The message's CA certificates are followed by issuer name. Many bearing the signer's issuer's
 /// name but not its key are each examined once and passed over, and the intermediate among them
 /// is found; without it, the message fails as it would with no CA certificates at all.
@@ -872,6 +988,110 @@ fn ca_certificates_bearing_the_issuers_name_without_its_key_are_passed_over() {
         Err(Error::Certval(_))
     ));
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}
+
+/// A message carrying more certificates than the settings allow, or than the default where they do
+/// not say or there are none, is refused, whoever its signer is.
+#[test]
+fn a_message_carrying_too_many_certificates_is_refused() {
+    let root = Ca::new("CN=root CA");
+    let signatory = rsa_signatory(&root, 37);
+    let credential = signatory.credential();
+    let env = environment(&root, &[]);
+    let message_with = |certificates: u64| {
+        let mut builder = SignedDataBuilder::new(MESSAGE);
+        builder.add_signer(Signer::explicit(&credential));
+        for _ in 1..certificates {
+            builder.add_certificate(Ca::new("CN=other CA").cert);
+        }
+        let ci = builder.build(&env).unwrap().content_info;
+        let held = signed_data(&ci).certificates.unwrap().0.len();
+        assert_eq!(held as u64, certificates);
+        ci
+    };
+    let refused = |result: Result<VerifiedSignedData, Error>| match result {
+        Ok(_) => false,
+        Err(Error::InvalidInput(e)) if e.contains("certificates, more than the") => true,
+        Err(e) => panic!("{e}"),
+    };
+    let limited = |max: u64| {
+        let mut settings = settings();
+        set_max_message_certificates(&mut settings, max);
+        assert_eq!(max_message_certificates(&settings), max);
+        settings
+    };
+    let default = PS_MAX_MESSAGE_CERTIFICATES_DEFAULT;
+    assert_eq!(max_message_certificates(&settings()), default);
+
+    let at_default = message_with(default);
+    let over_default = message_with(default + 1);
+    for (ci, settings, expected) in [
+        (&at_default, None, false),
+        (&over_default, None, true),
+        (&at_default, Some(settings()), false),
+        (&over_default, Some(settings()), true),
+        (&over_default, Some(limited(default + 1)), false),
+        (&at_default, Some(limited(default - 1)), true),
+    ] {
+        let settings = settings.as_ref();
+        let policy = SignerPolicy::AllMustVerify;
+        assert_eq!(
+            refused(env.verify_signed_data(ci, None, settings, policy)),
+            expected
+        );
+        let mut env = async_environment(&root);
+        let verified = block_on(env.verify_signed_data_async(
+            ci,
+            None,
+            settings,
+            policy,
+            &mut certval::NoFetcher,
+        ));
+        assert_eq!(refused(verified), expected);
+    }
+}
+
+/// CA certificates bearing a trust anchor's name cost no signature checks when the anchor itself
+/// issued the signer's issuer.
+#[test]
+fn ca_certificates_named_for_the_anchor_are_not_checked_when_it_issued_the_signers_issuer() {
+    let root = Ca::new("CN=root CA");
+    let intermediate = root.intermediate("CN=intermediate CA");
+    let signatory = rsa_signatory(&intermediate, 38);
+    let credential = signatory.credential();
+    let checks_with = |others: usize| {
+        let checks = Arc::new(Mutex::new(0));
+        let counted = checks.clone();
+        let verifier = pki_environment(&root, &[]);
+        let mut pe = Arc::into_inner(pki_environment(&root, &[])).unwrap();
+        pe.clear_verify_signature_message_callbacks();
+        pe.add_verify_signature_message_callback(
+            move |_: &PkiEnvironment,
+                  message: &[u8],
+                  signature: &BitString,
+                  algorithm: &AlgorithmIdentifierOwned,
+                  spki: &SubjectPublicKeyInfoOwned| {
+                *counted.lock().unwrap() += 1;
+                verifier.verify_signature_message(&verifier, message, signature, algorithm, spki)
+            },
+        );
+        let mut env = CmsEnvironment::new();
+        env.populate_software();
+        env.set_pki_environment(Arc::new(pe));
+        let mut builder = SignedDataBuilder::new(MESSAGE);
+        builder.add_signer(Signer::explicit(&credential));
+        builder.add_certificate(intermediate.cert.clone());
+        for _ in 0..others {
+            builder.add_certificate(Ca::new("CN=root CA").cert);
+        }
+        let ci = builder.build(&env).unwrap().content_info;
+        *checks.lock().unwrap() = 0;
+        env.verify_signed_data(&ci, None, Some(&settings()), SignerPolicy::AllMustVerify)
+            .unwrap();
+        let count = *checks.lock().unwrap();
+        count
+    };
+    assert_eq!(checks_with(5), checks_with(0));
 }
 
 // ---- OpenSSL
@@ -2031,18 +2251,64 @@ fn async_verification_fetches_an_intermediate_neither_the_message_nor_the_enviro
 }
 
 #[test]
-fn async_verification_adds_the_ca_certificates_the_message_carries() {
+fn async_verification_adds_the_message_ca_certificates_on_the_signers_path() {
     let root = Ca::new("CN=root CA");
     let intermediate = root.intermediate("CN=intermediate CA");
-    let signatory = rsa_signatory(&intermediate, 32);
+    let issuer_key = intermediate
+        .cert
+        .tbs_certificate()
+        .get_extension::<SubjectKeyIdentifier>()
+        .unwrap()
+        .unwrap()
+        .1;
+    let authority = AuthorityKeyIdentifier {
+        key_identifier: Some(issuer_key.0),
+        ..Default::default()
+    };
+    let signatory = rsa_signatory_with(
+        &intermediate,
+        32,
+        vec![
+            key_usage(KeyUsages::DigitalSignature),
+            extension(ID_CE_AUTHORITY_KEY_IDENTIFIER, false, &authority),
+        ],
+    );
     let ci = SignedDataBuilder::new(MESSAGE)
         .add_signer(Signer::explicit(&signatory.credential()))
         .add_certificate(intermediate.cert.clone())
+        // Named for the signer's issuer, but issued by no trust anchor.
+        .add_certificate(Ca::new("CN=intermediate CA").cert)
+        .add_certificate(
+            Ca::new("CN=root CA")
+                .intermediate("CN=intermediate CA")
+                .cert,
+        )
+        // Issued by the trust anchor, but not above the signer.
+        .add_certificate(root.intermediate("CN=other CA").cert)
         .build(&environment(&root, &[]))
         .unwrap()
         .content_info;
 
     let mut env = async_environment(&root);
+
+    // A signature that does not verify adds nothing.
+    let mut sd = signed_data(&ci);
+    let mut signer_info = sd.signer_infos.0.get(0).unwrap().clone();
+    let mut signature = signer_info.signature.as_bytes().to_vec();
+    signature[0] ^= 1;
+    signer_info.signature = OctetString::new(signature).unwrap();
+    sd.signer_infos = cms::signed_data::SignerInfos(vec![signer_info].try_into().unwrap());
+    let forged = ContentInfo {
+        content_type: ci.content_type,
+        content: Any::encode_from(&sd).unwrap(),
+    };
+    assert!(verify_async(&mut env, &forged, &mut certval::NoFetcher).is_err());
+    assert!(env
+        .pki_environment()
+        .unwrap()
+        .certificate_source()
+        .is_none());
+
     let verified = verify_async(&mut env, &ci, &mut certval::NoFetcher).unwrap();
     assert!(matches!(
         verified.verified_signers[0].vetting,
@@ -2053,13 +2319,9 @@ fn async_verification_adds_the_ca_certificates_the_message_carries() {
     assert!(verified.verified_signers[0]
         .message_ca_certificates
         .is_empty());
-    assert_eq!(
-        env.pki_environment()
-            .unwrap()
-            .certificate_source()
-            .map(certval::CertVector::len),
-        Some(1)
-    );
+    let source = env.pki_environment().unwrap().certificate_source().unwrap();
+    let held: Vec<_> = source.get_buffers().into_iter().map(|c| c.bytes).collect();
+    assert_eq!(held, vec![intermediate.cert.to_der().unwrap()]);
 }
 
 #[test]

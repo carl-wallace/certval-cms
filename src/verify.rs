@@ -9,8 +9,8 @@
 use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
 
 use certval::{
-    CertFile, CertVector, CertificateFetcher, CertificationPathSettings, PkiEnvironment,
-    StapledRevocationData,
+    CertificateFetcher, CertificationPathProcessingTypes, CertificationPathSettings,
+    PkiEnvironment, StapledRevocationData,
 };
 use cms::{
     cert::CertificateChoices,
@@ -47,7 +47,33 @@ use crate::error::{Error, Result};
 use crate::ess::SigningCertificateV2;
 use crate::revocation_info::{MessageRevocationData, RevocationInfoChoices};
 use crate::signed::{signature_algorithm_digest, signer_matches};
-use crate::vetting::{is_ca, KeyUse, Vetting};
+use crate::vetting::{KeyUse, Vetting};
+
+/// The key under which [`set_max_message_certificates`] stores, in a `CertificationPathSettings`, the
+/// most certificates a SignedData may carry and still be verified.
+pub const PS_MAX_MESSAGE_CERTIFICATES: &str = "certvalCmsMaxMessageCertificates";
+
+/// The limit where there are no settings, or none is stored in them: 64. A message carries its
+/// signers' certificates and their chains, a few for each.
+pub const PS_MAX_MESSAGE_CERTIFICATES_DEFAULT: u64 = 64;
+
+/// The most certificates a SignedData may carry and still be verified under `settings`:
+/// [`PS_MAX_MESSAGE_CERTIFICATES_DEFAULT`] unless [`set_max_message_certificates`] stored another.
+pub fn max_message_certificates(settings: &CertificationPathSettings) -> u64 {
+    match settings.0.get(PS_MAX_MESSAGE_CERTIFICATES) {
+        Some(CertificationPathProcessingTypes::U64(max)) => *max,
+        _ => PS_MAX_MESSAGE_CERTIFICATES_DEFAULT,
+    }
+}
+
+/// Stores in `settings` the most certificates a SignedData may carry and still be verified. The
+/// sender chooses a message's certificates, and the work of building paths grows with their number.
+pub fn set_max_message_certificates(settings: &mut CertificationPathSettings, max: u64) {
+    settings.0.insert(
+        String::from(PS_MAX_MESSAGE_CERTIFICATES),
+        CertificationPathProcessingTypes::U64(max),
+    );
+}
 
 /// Where a signer's certificate came from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -275,32 +301,6 @@ struct EncapsulatedContent {
     econtent: Option<OctetString>,
 }
 
-/// Adds the CA certificates among `message_certs` that `pe`'s certificate source does not hold to
-/// that source, setting a source if `pe` has none. When anything was added, the source's partial
-/// paths are extended with the paths the additions make possible; the existing ones are kept.
-fn add_message_ca_certificates(
-    pe: &mut PkiEnvironment,
-    settings: &CertificationPathSettings,
-    message_certs: &[Certificate],
-) -> Result<()> {
-    let mut source = pe.take_certificate_source().unwrap_or_default();
-    // `push` skips a certificate whose bytes the source already holds, including one repeated
-    // within the message, so the source's length says what was added.
-    let before = source.len();
-    for cert in message_certs.iter().filter(|c| is_ca(c)) {
-        source.push(CertFile {
-            filename: format!("SignedData certificate {}", source.len() - before + 1),
-            bytes: cert.to_der()?,
-        });
-    }
-    if source.len() > before {
-        source.initialize(settings)?;
-        source.expand_partial_paths(pe, settings);
-    }
-    pe.set_certificate_source(source);
-    Ok(())
-}
-
 fn certificates(signed_data: &SignedDataContent) -> Vec<Certificate> {
     signed_data
         .certificates
@@ -512,11 +512,22 @@ impl CmsEnvironment {
     fn prepare_signed_data(
         content_info: &ContentInfo,
         detached_content: Option<&[u8]>,
+        settings: Option<&CertificationPathSettings>,
     ) -> Result<PreparedSignedData> {
         let signed_data = signed_data(content_info)?;
         if signed_data.signer_infos.0.is_empty() {
             return Err(Error::InvalidInput(String::from(
                 "a SignedData with no signers; its certificates are read with certificates_only",
+            )));
+        }
+        let carried = signed_data.certificates.as_ref().map_or(0, |c| c.0.len());
+        let max = settings.map_or(
+            PS_MAX_MESSAGE_CERTIFICATES_DEFAULT,
+            max_message_certificates,
+        );
+        if carried as u64 > max {
+            return Err(Error::InvalidInput(format!(
+                "the message carries {carried} certificates, more than the {max} allowed"
             )));
         }
         let content_type = signed_data.encap_content_info.econtent_type;
@@ -577,6 +588,10 @@ impl CmsEnvironment {
     /// A SignedData with no signers is refused; its certificates are read with
     /// [`certificates_only`].
     ///
+    /// A message carrying more certificates than [`max_message_certificates`] says `settings` allow
+    /// is refused, as is one carrying more than [`PS_MAX_MESSAGE_CERTIFICATES_DEFAULT`] when there
+    /// are no settings.
+    ///
     /// Requires a `PkiEnvironment`, which performs the hashing and signature verification, whether
     /// or not `settings` are given. A signature whose algorithm no implementation registered there
     /// verifies is [`Error::Unrecognized`]; RSA in software is certval's `rsa` feature, which this
@@ -588,7 +603,7 @@ impl CmsEnvironment {
         settings: Option<&CertificationPathSettings>,
         policy: SignerPolicy,
     ) -> Result<VerifiedSignedData> {
-        let prepared = Self::prepare_signed_data(content_info, detached_content)?;
+        let prepared = Self::prepare_signed_data(content_info, detached_content, settings)?;
         let mut digests = ContentDigests::default();
         let mut results = PolicyResults::new(policy);
         let mut stapler = settings.map(|settings| prepared.stapler(settings));
@@ -626,9 +641,12 @@ impl CmsEnvironment {
     /// under certval's `remote` feature revocation is checked over the network as the settings ask.
     ///
     /// With `settings`, the `PkiEnvironment` is changed, so this environment must hold the only
-    /// reference to it ([`Error::PkiEnvironmentShared`] otherwise): the CA certificates the message
-    /// carries are added to its certificate source, a source being set if it has none, and stay
-    /// there, as do the issuers fetched, so [`VerifiedSigner::message_ca_certificates`] is empty.
+    /// reference to it ([`Error::PkiEnvironmentShared`] otherwise). Once a signer's signature has
+    /// verified, the message's CA certificates that are on a path from a trust anchor to that signer
+    /// are added to its certificate source, a source being set if it has none. They stay there, as do
+    /// the issuers fetched, so [`VerifiedSigner::message_ca_certificates`] is empty. The rest of the
+    /// message's certificates are not added, including a CA certificate whose own issuer would have
+    /// to be fetched.
     /// Without settings, nothing is vetted and nothing is changed.
     pub async fn verify_signed_data_async<F: CertificateFetcher>(
         &mut self,
@@ -638,19 +656,15 @@ impl CmsEnvironment {
         policy: SignerPolicy,
         fetcher: &mut F,
     ) -> Result<VerifiedSignedData> {
-        let prepared = Self::prepare_signed_data(content_info, detached_content)?;
+        let prepared = Self::prepare_signed_data(content_info, detached_content, settings)?;
         let mut digests = ContentDigests::default();
         let mut results = PolicyResults::new(policy);
 
         let mut stapler = settings.map(|settings| prepared.stapler(settings));
 
-        // add certs from the message to the certificate source used by the builder
-        if let Some(settings) = settings {
-            add_message_ca_certificates(
-                self.pki_environment_mut()?,
-                settings,
-                &prepared.message_certs,
-            )?;
+        // An environment that cannot be changed fails the message, whatever the policy.
+        if settings.is_some() {
+            self.pki_environment_mut()?;
         }
 
         for signer_info in &prepared.signer_infos {
@@ -660,10 +674,11 @@ impl CmsEnvironment {
                 stapler.as_mut(),
             ) {
                 (Ok(mut signer), Some(settings), Some(stapler)) => self
-                    .vet_certificate_stapled_async(
+                    .vet_with_candidates_async(
                         &signer.certificate,
                         KeyUse::Signing,
                         settings,
+                        &prepared.message_certs,
                         stapler,
                         fetcher,
                     )

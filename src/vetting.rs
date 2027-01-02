@@ -6,14 +6,15 @@
 //! ([`Vetting`]). Settings passed to an environment holding no `PkiEnvironment` are an error, never
 //! a silent skip.
 
-use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, format, sync::Arc, vec, vec::Vec};
 use core::fmt;
 
 use certval::{
-    build_and_validate, build_and_validate_local, validate_one_path_local, BuildOutcome,
-    CertificateFetcher, CertificationPath, CertificationPathResults, CertificationPathSettings,
-    DeferDecodeSigned, NoStapler, PDVCertificate, PathValidationStatus, PkiEnvironment, Stapler,
-    StopAt, PS_MAX_PATH_LENGTH_CONSTRAINT,
+    build_and_validate, build_and_validate_local, compare_names,
+    get_subject_public_key_info_from_trust_anchor, prepare_paths, validate_one_path_local,
+    BuildOutcome, CertFile, CertVector, CertificateFetcher, CertificationPathResults,
+    CertificationPathSettings, DeferDecodeSigned, NoStapler, PDVCertificate, PathValidationStatus,
+    PkiEnvironment, Stapler, StopAt,
 };
 use const_oid::db::{
     fips203::{ID_ALG_ML_KEM_1024, ID_ALG_ML_KEM_512, ID_ALG_ML_KEM_768},
@@ -221,7 +222,7 @@ impl CmsEnvironment {
     }
 
     /// Vets as [`vet_certificate`](Self::vet_certificate) does, and if the `PkiEnvironment`'s
-    /// sources yield no path, prepares paths by hand through `candidates`, CA certificates a message
+    /// sources yield no path, prepares paths through `candidates`, CA certificates a message
     /// carried, together with the `PkiEnvironment`'s own intermediates, and validates those with the
     /// `PkiEnvironment` as it is; nothing is added to it. Returns the candidates on the path that
     /// validated, which the `PkiEnvironment` lacked. `stapler` puts revocation data the caller
@@ -250,35 +251,60 @@ impl CmsEnvironment {
         };
 
         // The message's CA certificates are consulted only when the environment has no valid path.
-        let candidates: Vec<&Certificate> = candidates.iter().filter(|c| is_ca(c)).collect();
-        if candidates.is_empty() {
+        if !candidates.iter().any(is_ca) {
             return Err(Error::Certval(failure));
         }
-        let decoded = candidates
-            .iter()
-            .map(|c| pdv_certificate(c))
-            .collect::<Result<Vec<_>>>()?;
-        let mut prepared = vec![];
-        let mut budget = MAX_PREPARED_CANDIDATES;
-        prepare_paths(
-            pe,
-            &target,
-            &target,
-            &decoded,
-            &mut vec![],
-            &mut prepared,
-            &mut budget,
-        );
-        for (mut path, used) in prepared {
-            let from_message = used.into_iter().map(|i| candidates[i].clone()).collect();
-            stapler.staple(&mut path);
-            let (_, results, outcome) = validate_one_path_local(pe, settings, &path);
-            match outcome {
-                Ok(()) => return Ok((Vetting::Validated(Box::new(results)), from_message)),
-                Err(e) => failure = e,
+        let (from_message, from_environment) = certificates_above(pe, &target, candidates)?;
+        // First the message's alone, then with the environment's that may join them to an anchor.
+        let mut attempts = vec![vec![]];
+        if !from_environment.is_empty() {
+            attempts.push(from_environment);
+        }
+        for environment in &attempts {
+            let certs: Vec<&[u8]> = from_message
+                .iter()
+                .chain(environment)
+                .map(PDVCertificate::as_bytes)
+                .collect();
+            for mut path in prepare_paths(pe, settings, &target, &certs)? {
+                stapler.staple(&mut path);
+                let (_, results, outcome) = validate_one_path_local(pe, settings, &path);
+                match outcome {
+                    Ok(()) => {
+                        // From the target's issuer upward; a path's intermediates run down to it.
+                        let used = path
+                            .intermediates
+                            .iter()
+                            .rev()
+                            .filter(|c| from_message.iter().any(|m| m.as_bytes() == c.as_bytes()))
+                            .map(|c| Certificate::from_der(c.as_bytes()))
+                            .collect::<der::Result<Vec<_>>>()?;
+                        return Ok((Vetting::Validated(Box::new(results)), used));
+                    }
+                    Err(e) => failure = e,
+                }
             }
         }
         Err(Error::Certval(failure))
+    }
+
+    /// Vets as [`vet_certificate_stapled_async`](Self::vet_certificate_stapled_async) does, after
+    /// adding to the `PkiEnvironment` those of `candidates`, CA certificates a message carried, that
+    /// are on a path to `cert` (see [`add_certificates_on_paths`]).
+    pub(crate) async fn vet_with_candidates_async<S: Stapler, F: CertificateFetcher>(
+        &mut self,
+        cert: &Certificate,
+        key_use: KeyUse,
+        settings: &CertificationPathSettings,
+        candidates: &[Certificate],
+        stapler: &mut S,
+        fetcher: &mut F,
+    ) -> Result<Vetting> {
+        let pe = self.pki_environment_mut()?;
+        require_key_usage(cert, key_use)?;
+        add_certificates_on_paths(pe, settings, &pdv_certificate(cert)?, candidates)?;
+        self.vet_certificate_stapled_async(cert, key_use, settings, stapler, fetcher)
+            .await
     }
 
     /// Registers a source of recipient certificates after those already registered.
@@ -328,13 +354,112 @@ impl CmsEnvironment {
     }
 }
 
-/// The most issuer candidates one path preparation examines, over all of its branches. A message's
-/// CA certificates are its sender's chain and perhaps a few cross-certificates; the bound keeps a
-/// message stuffed with CA certificates bearing one issuer's name from occupying the verifier.
-const MAX_PREPARED_CANDIDATES: usize = 64;
-
 fn pdv_certificate(cert: &Certificate) -> Result<PDVCertificate> {
     Ok(PDVCertificate::try_from(cert.to_der()?.as_slice())?)
+}
+
+/// The certificates that may be above `target`, found by following issuer names up from it: the CA
+/// certificates among `candidates`, nearest first, and those `pe` holds. Names are followed through both together, since a path may use both, and
+/// not above a certificate one of `pe`'s trust anchors issued.
+fn certificates_above(
+    pe: &PkiEnvironment,
+    target: &PDVCertificate,
+    candidates: &[Certificate],
+) -> Result<(Vec<PDVCertificate>, Vec<PDVCertificate>)> {
+    let mut from_message = vec![];
+    let mut from_environment = vec![];
+    let mut issuers = vec![target.decoded().tbs_certificate().issuer().clone()];
+    let mut next = 0;
+    while let Some(name) = issuers.get(next).cloned() {
+        next += 1;
+        let first = (from_message.len(), from_environment.len());
+        for cert in candidates
+            .iter()
+            .filter(|c| compare_names(c.tbs_certificate().subject(), &name) && is_ca(c))
+        {
+            from_message.push(pdv_certificate(cert)?);
+        }
+        from_environment.extend(pe.get_cert_by_name(&name).into_iter().cloned());
+        for cert in from_message[first.0..]
+            .iter()
+            .chain(&from_environment[first.1..])
+        {
+            let issuer = cert.decoded().tbs_certificate().issuer();
+            // A check that fails adds the name, so however many certificates bear one issuer's name,
+            // no more than one check fails for it.
+            if !issuers.iter().any(|i| compare_names(i, issuer)) && !issued_by_anchor(pe, cert) {
+                issuers.push(issuer.clone());
+            }
+        }
+    }
+    Ok((from_message, from_environment))
+}
+
+/// Adds to `pe`'s certificate source those of `candidates` that are on a path [`prepare_paths`] finds
+/// from one of `pe`'s trust anchors to `target`, through them and the certificates `pe` holds. Sets a
+/// source if `pe` has none. The source's partial paths are extended with those the additions make
+/// possible.
+fn add_certificates_on_paths(
+    pe: &mut PkiEnvironment,
+    settings: &CertificationPathSettings,
+    target: &PDVCertificate,
+    candidates: &[Certificate],
+) -> Result<()> {
+    let (from_message, from_environment) = certificates_above(pe, target, candidates)?;
+    let paths = if from_message.is_empty() {
+        vec![]
+    } else {
+        let certs: Vec<&[u8]> = from_message
+            .iter()
+            .chain(&from_environment)
+            .map(PDVCertificate::as_bytes)
+            .collect();
+        prepare_paths(pe, settings, target, &certs)?
+    };
+
+    let mut source = pe.take_certificate_source().unwrap_or_default();
+    // `push` skips a certificate whose bytes the source already holds, so the source's length says
+    // whether any was added.
+    let before = source.len();
+    for cert in from_message.iter().map(PDVCertificate::as_bytes) {
+        if paths
+            .iter()
+            .any(|p| p.intermediates.iter().any(|c| c.as_bytes() == cert))
+        {
+            source.push(CertFile {
+                filename: format!("SignedData certificate {}", source.len() - before + 1),
+                bytes: cert.to_vec(),
+            });
+        }
+    }
+    let prepared = if source.len() > before {
+        source
+            .initialize(settings)
+            .map(|_| source.expand_partial_paths(pe, settings))
+    } else {
+        Ok(())
+    };
+    pe.set_certificate_source(source);
+    Ok(prepared?)
+}
+
+/// Whether the key of the trust anchor `pe` finds for `cert` verifies its signature. An anchor can be
+/// found by name alone, and may then hold another key.
+fn issued_by_anchor(pe: &PkiEnvironment, cert: &PDVCertificate) -> bool {
+    let Ok(anchor) = pe.get_trust_anchor_for_target(cert) else {
+        return false;
+    };
+    let Ok(signed) = DeferDecodeSigned::from_der(cert.as_bytes()) else {
+        return false;
+    };
+    pe.verify_signature_message(
+        pe,
+        &signed.tbs_field,
+        &signed.signature,
+        &signed.signature_algorithm,
+        get_subject_public_key_info_from_trust_anchor(anchor.decoded()),
+    )
+    .is_ok()
 }
 
 /// Whether `cert` is a CA certificate: basic constraints with cA set.
@@ -392,82 +517,6 @@ fn require_key_usage(cert: &Certificate, key_use: KeyUse) -> Result<()> {
         )));
     }
     Ok(())
-}
-
-/// Prepares the paths from `current` up to a trust anchor, following issuer names through
-/// `candidates` and the `PkiEnvironment`'s intermediates, descending only into a certificate whose
-/// key verifies the one below it. `chain` holds the certificates above the target so far, each
-/// with its position in `candidates` if it came from there; each path found is pushed to `paths`
-/// with the positions of the candidates it used. `budget` is the number of candidates still to be
-/// examined; the walk stops when it reaches zero.
-#[allow(clippy::too_many_arguments)]
-fn prepare_paths(
-    pe: &PkiEnvironment,
-    target: &PDVCertificate,
-    current: &PDVCertificate,
-    candidates: &[PDVCertificate],
-    chain: &mut Vec<(PDVCertificate, Option<usize>)>,
-    paths: &mut Vec<(CertificationPath, Vec<usize>)>,
-    budget: &mut usize,
-) {
-    if let Ok(anchor) = pe.get_trust_anchor_for_target(current) {
-        // The chain runs from the target's issuer upward; a path's intermediates run from the one
-        // the anchor issued down.
-        let intermediates = chain.iter().rev().map(|(c, _)| c.clone()).collect();
-        let used = chain
-            .iter()
-            .filter_map(|(_, candidate)| *candidate)
-            .collect();
-        paths.push((
-            CertificationPath::new(anchor.clone(), intermediates, target.clone()),
-            used,
-        ));
-        return;
-    }
-    // No further than certval would accept a path: a longer one is rejected when validated.
-    if chain.len() >= usize::from(PS_MAX_PATH_LENGTH_CONSTRAINT) {
-        return;
-    }
-    let issuer = current.decoded().tbs_certificate().issuer();
-    let from_candidates = candidates
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.decoded().tbs_certificate().subject() == issuer)
-        .map(|(i, c)| (c, Some(i)));
-    let from_environment = pe.get_cert_by_name(issuer).into_iter().map(|c| (c, None));
-    for (next, candidate) in from_candidates.chain(from_environment) {
-        if next == target || chain.iter().any(|(c, _)| c == next) {
-            continue;
-        }
-        if *budget == 0 {
-            debug!("path preparation stopped after {MAX_PREPARED_CANDIDATES} issuer candidates");
-            return;
-        }
-        *budget -= 1;
-        if !signed_by(pe, current, next) {
-            continue;
-        }
-        chain.push((next.clone(), candidate));
-        prepare_paths(pe, target, next, candidates, chain, paths, budget);
-        chain.pop();
-    }
-}
-
-/// Whether `issuer`'s key verifies `cert`'s signature. An algorithm no verifier in `pe` implements
-/// and a certificate whose signature does not decode are `false`, as a path through `issuer` would
-/// not validate either.
-fn signed_by(pe: &PkiEnvironment, cert: &PDVCertificate, issuer: &PDVCertificate) -> bool {
-    let Ok(signed) = DeferDecodeSigned::from_der(cert.as_bytes()) else {
-        return false;
-    };
-    pe.verify_signature_message(
-        pe,
-        &signed.tbs_field,
-        &signed.signature,
-        &signed.signature_algorithm,
-        issuer.decoded().tbs_certificate().subject_public_key_info(),
-    )
-    .is_ok()
 }
 
 impl From<certval::Error> for Error {
